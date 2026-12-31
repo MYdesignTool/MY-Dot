@@ -1,0 +1,15 @@
+/build*/
+/out/
+/artifacts/
+/HAP-log.txt
+/.vs/
+/CMakeUserPresets.json
+*.aex
+*.obj
+*.pdb
+*.ilk
+*.user
+*.aep
+__pycache__/
+*AfterEffectsSDK*/
+AdobeSDK/

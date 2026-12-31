@@ -1,0 +1,68 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace mydot {
+
+// Menu values are one-based to match AE. Angles are clockwise degrees in Y-down space.
+enum class Shape { Circle = 1, Rectangle, Rounded, Cross, Star, Custom };
+enum class Rotation { Default = 1, TowardCenter, Fixed };
+enum class SizeMode { Fixed = 1, Luminance, Alpha };
+enum class Mask { Default = 1, None, Layer };
+enum class Depth { U8, U16, F32 };
+enum class Status { Ok, InvalidInput, LimitExceeded, Cancelled };
+
+struct Color { float r, g, b; };
+struct Params {
+    Shape shape = Shape::Circle;
+    double roundness = 0.25;  // fraction of half the side
+    Color color{1, 1, 1};
+    double size = 10;
+    double angle = 0;
+    Rotation rotation = Rotation::Default;
+    double opacity = 1;
+
+    double spacingX = 20, spacingY = 20;
+    double centerX = 0, centerY = 0; // host supplies the layer center by default
+    double gridAngle = 0;
+
+    SizeMode sizeMode = SizeMode::Fixed;
+    bool invertSample = false;
+    Mask mask = Mask::Default;
+    bool invertMask = false;
+
+    std::int32_t seed = 0;
+    double randomSize = 0, randomAngle = 0, randomOpacity = 0;
+    double randomX = 0, randomY = 0;
+    double randomHue = 0, randomSat = 0, randomValue = 0;
+
+    bool transparent = true;
+    Color background{0, 0, 0};
+};
+
+// Premultiplied ARGB in memory order. Unity is 255, 32768 or 1.0.
+// Each view is a tile. origin is its top-left edge in downsampled layer pixels.
+// A missing image is {}. The caller owns all memory for the duration of render().
+template<class Pointer> struct View {
+    Pointer data = nullptr;
+    int width = 0, height = 0;
+    std::ptrdiff_t rowBytes = 0;
+    Depth depth = Depth::U8;
+    int originX = 0, originY = 0;
+};
+using Image = View<const void*>;
+using Output = View<void*>;
+struct Inputs { Image source, custom, mask; };
+struct Control {
+    // Downsampled pixels per full-resolution pixel. All Params lengths are full resolution.
+    double scaleX = 1, scaleY = 1;
+    bool (*cancelled)(void*) = nullptr;
+    void* context = nullptr;
+};
+
+// Percentage controls are fractions. Random amplitudes are symmetric about zero.
+// Luminance uses straight Rec.709 RGB. Diameter scales linearly with the sample.
+Status render(const Params&, const Inputs&, const Output&, const Control& = {});
+
+} // namespace mydot

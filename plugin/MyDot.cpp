@@ -1,0 +1,511 @@
+#ifndef _WINDOWS
+#define _WINDOWS
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+#define PF_DEEP_COLOR_AWARE 1
+#include "AEConfig.h"
+#include "entry.h"
+#include "AE_Effect.h"
+#include "AE_EffectCB.h"
+#include "AE_EffectCBSuites.h"
+#include "AE_EffectSuites.h"
+#include "AE_GeneralPlug.h"
+#include "AE_Macros.h"
+#include "Param_Utils.h"
+#include <Windows.h>
+
+#include "MyDotVersion.h"
+#include "mydot/render.h"
+
+#include <algorithm>
+#include <cmath>
+#include <memory>
+
+namespace {
+using namespace mydot;
+
+static_assert(MYDOT_VERSION == PF_VERSION(0, 1, 0, PF_Stage_DEVELOP, 1));
+static_assert(MYDOT_FLAGS == (PF_OutFlag_DEEP_COLOR_AWARE | PF_OutFlag_SEND_UPDATE_PARAMS_UI |
+                             PF_OutFlag_USE_OUTPUT_EXTENT));
+static_assert(MYDOT_FLAGS2 == (PF_OutFlag2_SUPPORTS_SMART_RENDER | PF_OutFlag2_FLOAT_COLOR_AWARE |
+                              PF_OutFlag2_PARAM_GROUP_START_COLLAPSED_FLAG));
+static_assert(sizeof(PF_Pixel) == 4 && sizeof(PF_Pixel16) == 8 && sizeof(PF_PixelFloat) == 16);
+
+// AE array positions. Persistent disk IDs below are independent of position.
+enum Index {
+    Input, ShapeGroup, S01, S02, S03, S04, S05, S07, S08, S09, ShapeEnd,
+    GridGroup, G02, G03, G04, G06, GridEnd,
+    HalfGroup, H01, H02, M01, M02, M04, HalfEnd,
+    RandomGroup, R03, R04, R06, R07, R08, R09, R10, R11, R12, RandomEnd,
+    BackgroundGroup, B01, B02, BackgroundEnd, Count
+};
+
+void check(PF_Err err) {
+    if (err) throw err;
+}
+
+template<class T>
+class Suite {
+    SPBasicSuite* basic_;
+    const char* name_;
+    int version_;
+    const void* suite_ = nullptr;
+public:
+    Suite(PF_InData* in, const char* name, int version)
+        : basic_(in->pica_basicP), name_(name), version_(version) {
+        if (basic_->AcquireSuite(name, version, &suite_) || !suite_)
+            throw PF_Err(PF_Err_INVALID_CALLBACK);
+    }
+    Suite(const Suite&) = delete;
+    Suite& operator=(const Suite&) = delete;
+    ~Suite() { basic_->ReleaseSuite(name_, version_); }
+    const T* operator->() const { return static_cast<const T*>(suite_); }
+};
+
+// Legacy Windows AE controls expect native multibyte text. Avoid lossy
+// substitution on Windows installations without a Chinese-capable code page.
+struct Label {
+    char value[128]{};
+    Label(const wchar_t* zh, const char* en) {
+        const UINT cp = GetOEMCP();
+        if ((cp != 936 && cp != CP_UTF8) ||
+            !WideCharToMultiByte(cp, 0, zh, -1, value, sizeof(value), nullptr, nullptr)) {
+            strcpy_s(value, en);
+        }
+    }
+    operator const char*() const { return value; }
+};
+
+PF_Err setupParams(PF_InData* in_data, PF_OutData* out) {
+    static const Label shapes(L"圆形|矩形|圆角矩形|十字|星星|自定义形状",
+                              "Circle|Rectangle|Rounded Rectangle|Cross|Star|Custom Shape");
+    static const Label rotations(L"默认|指向中心|固定角度", "Default|Toward Center|Fixed Angle");
+    static const Label modes(L"固定大小|源图亮度|源图 Alpha", "Fixed|Source Luminance|Source Alpha");
+    static const Label masks(L"默认|无|图层", "Default|None|Layer");
+    constexpr auto watch = PF_ParamFlag_SUPERVISE;
+    constexpr auto collapsed = PF_ParamFlag_START_COLLAPSED;
+    constexpr auto percent = PF_ValueDisplayFlag_PERCENT;
+    constexpr auto fine = PF_Precision_HUNDREDTHS;
+    PF_ParamDef def{};
+
+    PF_ADD_TOPICX(Label(L"点形状与外观", "Shape"), 0, 100);
+    PF_ADD_POPUPX(Label(L"形状", "Shape"), 6, 1, shapes, watch, 101);
+    PF_ADD_FLOAT_SLIDERX_DISABLED(Label(L"圆角半径", "Roundness"), 0, 100, 0, 100, 25, fine, percent, 0, 102);
+    def = {};
+    def.ui_flags = PF_PUI_DISABLED;
+    PF_ADD_LAYER(Label(L"自定义形状图层", "Custom Shape Layer"), PF_LayerDefault_NONE, 103);
+    def = {};
+    PF_ADD_COLOR(Label(L"颜色", "Color"), 255, 255, 255, 104);
+    PF_ADD_FLOAT_SLIDERX(Label(L"大小", "Size"), 0, 30000, 0, 200, 10, fine, 0, 0, 105);
+    def = {};
+    PF_ADD_ANGLE(Label(L"旋转", "Rotation"), 0, 107);
+    PF_ADD_POPUPX(Label(L"旋转类型", "Rotation Type"), 3, 1, rotations, 0, 108);
+    PF_ADD_FLOAT_SLIDERX(Label(L"不透明度", "Opacity"), 0, 100, 0, 100, 100, fine, percent, 0, 109);
+    def = {};
+    PF_END_TOPIC(199);
+
+    PF_ADD_TOPICX(Label(L"点阵布局", "Grid"), 0, 200);
+    PF_ADD_FLOAT_SLIDERX(Label(L"距离 X", "Distance X"), 0.1f, 30000, 0.1f, 200, 20, fine, 0, 0, 202);
+    PF_ADD_FLOAT_SLIDERX(Label(L"距离 Y", "Distance Y"), 0.1f, 30000, 0.1f, 200, 20, fine, 0, 0, 203);
+    def = {};
+    PF_ADD_POINT(Label(L"中心位置", "Center"), 50, 50, FALSE, 204);
+    def = {};
+    PF_ADD_ANGLE(Label(L"全局旋转", "Global Rotation"), 0, 206);
+    def = {};
+    PF_END_TOPIC(299);
+
+    PF_ADD_TOPICX(Label(L"半调与遮罩", "Halftone and Mask"), 0, 300);
+    PF_ADD_POPUPX(Label(L"点大小模式", "Dot Size Mode"), 3, 1, modes, watch, 301);
+    PF_ADD_CHECKBOXX(Label(L"反转采样", "Invert Sampling"), FALSE, 0, 302);
+    PF_ADD_POPUPX(Label(L"遮罩", "Mask"), 3, 1, masks, watch, 401);
+    def = {};
+    def.ui_flags = PF_PUI_DISABLED;
+    // AE supplies the native source selector (M03) as part of this layer control.
+    PF_ADD_LAYER(Label(L"遮罩图层", "Mask Layer"), PF_LayerDefault_NONE, 402);
+    PF_ADD_CHECKBOXX(Label(L"反转遮罩", "Invert Mask"), FALSE, 0, 404);
+    def = {};
+    PF_END_TOPIC(399);
+
+    PF_ADD_TOPICX(Label(L"随机化", "Randomization"), collapsed, 500);
+    def = {};
+    PF_ADD_SLIDER(Label(L"随机种子", "Random Seed"), -1000000, 1000000, 0, 1000, 0, 503);
+    PF_ADD_FLOAT_SLIDERX(Label(L"大小", "Size"), 0, 100, 0, 100, 0, fine, percent, 0, 504);
+    PF_ADD_FLOAT_SLIDERX(Label(L"旋转 (°)", "Rotation (deg)"), 0, 3600, 0, 180, 0, fine, 0, 0, 506);
+    PF_ADD_FLOAT_SLIDERX(Label(L"不透明度", "Opacity"), 0, 100, 0, 100, 0, fine, percent, 0, 507);
+    PF_ADD_FLOAT_SLIDERX(Label(L"距离 X", "Distance X"), 0, 30000, 0, 100, 0, fine, 0, 0, 508);
+    PF_ADD_FLOAT_SLIDERX(Label(L"距离 Y", "Distance Y"), 0, 30000, 0, 100, 0, fine, 0, 0, 509);
+    def = {};
+    PF_ADD_ANGLE(Label(L"H 色相", "H Hue"), 0, 510);
+    PF_ADD_FLOAT_SLIDERX(Label(L"S 饱和度", "S Saturation"), 0, 100, 0, 100, 0, fine, percent, 0, 511);
+    PF_ADD_FLOAT_SLIDERX(Label(L"V 明度", "V Value"), 0, 100, 0, 100, 0, fine, percent, 0, 512);
+    def = {};
+    PF_END_TOPIC(599);
+
+    PF_ADD_TOPICX(Label(L"背景与输出", "Background"), collapsed, 600);
+    PF_ADD_CHECKBOXX(Label(L"透明背景", "Transparent Background"), TRUE, watch, 601);
+    def = {};
+    def.ui_flags = PF_PUI_DISABLED;
+    PF_ADD_COLOR(Label(L"背景颜色", "Background Color"), 0, 0, 0, 602);
+    def = {};
+    PF_END_TOPIC(699);
+    out->num_params = Count;
+    return PF_Err_NONE;
+}
+
+void setupGlobal(PF_InData* in_data, PF_OutData* out) {
+    out->my_version = MYDOT_VERSION;
+    out->out_flags = MYDOT_FLAGS;
+    out->out_flags2 = MYDOT_FLAGS2;
+
+    // Only the UI needs the AEGP registration ID. No render data is shared.
+    Suite<AEGP_UtilitySuite6> utility(in_data, kAEGPUtilitySuite, kAEGPUtilitySuiteVersion6);
+    AEGP_PluginID id{};
+    check(utility->AEGP_RegisterWithAEGP(nullptr, MYDOT_NAME, &id));
+    auto handle = PF_NEW_HANDLE(sizeof(id));
+    if (!handle) throw PF_Err(PF_Err_OUT_OF_MEMORY);
+    auto* data = static_cast<AEGP_PluginID*>(PF_LOCK_HANDLE(handle));
+    if (!data) {
+        PF_DISPOSE_HANDLE(handle);
+        throw PF_Err(PF_Err_OUT_OF_MEMORY);
+    }
+    *data = id;
+    PF_UNLOCK_HANDLE(handle);
+    out->global_data = handle;
+}
+
+void updateUI(PF_InData* in_data, PF_ParamDef* params[]) {
+    Suite<PF_ParamUtilsSuite3> ui(in_data, kPFParamUtilsSuite, kPFParamUtilsSuiteVersion3);
+    const auto enable = [&](Index index, bool active) {
+        PF_ParamDef copy = *params[index];
+        if (active) copy.ui_flags &= ~PF_PUI_DISABLED;
+        else copy.ui_flags |= PF_PUI_DISABLED;
+        if (copy.ui_flags != params[index]->ui_flags)
+            check(ui->PF_UpdateParamUI(in_data->effect_ref, index, &copy));
+    };
+    const bool rounded = params[S01]->u.pd.value == int(Shape::Rounded);
+    const bool custom = params[S01]->u.pd.value == int(Shape::Custom);
+    enable(S02, rounded);
+    enable(S03, custom);
+    enable(H02, params[H01]->u.pd.value != int(SizeMode::Fixed));
+    enable(M02, params[M01]->u.pd.value == int(Mask::Layer));
+    enable(M04, params[M01]->u.pd.value != int(Mask::None));
+    enable(B02, !params[B01]->u.bd.value);
+
+    // PF_UpdateParamUI cannot change visibility in AE. Change only the two
+    // affected stream flags, without adding entries to the user's undo stack.
+    if (!in_data->global_data) return;
+    auto* data = static_cast<AEGP_PluginID*>(PF_LOCK_HANDLE(in_data->global_data));
+    if (!data) throw PF_Err(PF_Err_OUT_OF_MEMORY);
+    const auto id = *data;
+    PF_UNLOCK_HANDLE(in_data->global_data);
+    Suite<AEGP_PFInterfaceSuite1> pf(in_data, kAEGPPFInterfaceSuite, kAEGPPFInterfaceSuiteVersion1);
+    Suite<AEGP_EffectSuite4> effects(in_data, kAEGPEffectSuite, kAEGPEffectSuiteVersion4);
+    Suite<AEGP_StreamSuite6> streams(in_data, kAEGPStreamSuite, kAEGPStreamSuiteVersion6);
+    Suite<AEGP_DynamicStreamSuite4> dynamic(in_data, kAEGPDynamicStreamSuite, kAEGPDynamicStreamSuiteVersion4);
+    AEGP_EffectRefH effect = nullptr;
+    check(pf->AEGP_GetNewEffectForEffect(id, in_data->effect_ref, &effect));
+    const auto hide = [&](Index index, bool hidden) {
+        AEGP_StreamRefH stream = nullptr;
+        A_Err err = streams->AEGP_GetNewEffectStreamByIndex(id, effect, index, &stream);
+        if (!err) {
+            AEGP_DynStreamFlags flags{};
+            err = dynamic->AEGP_GetDynamicStreamFlags(stream, &flags);
+            if (!err && bool(flags & AEGP_DynStreamFlag_HIDDEN) != hidden)
+                err = dynamic->AEGP_SetDynamicStreamFlag(stream, AEGP_DynStreamFlag_HIDDEN, FALSE, hidden);
+            streams->AEGP_DisposeStream(stream);
+        }
+        return err;
+    };
+    auto err = hide(S02, !rounded);
+    if (!err) err = hide(S03, !custom);
+    effects->AEGP_DisposeEffect(effect);
+    check(err);
+}
+
+// The old render selector supplies the scalar controls. SmartFX has to
+// check out each one, and layer controls always need their own checkout.
+class Value {
+    PF_InData* in_;
+    PF_ParamDef local_{};
+public:
+    const PF_ParamDef* def;
+    Value(PF_InData* in, PF_ParamDef** supplied, Index index)
+        : in_(in), def(supplied ? supplied[index] : &local_) {
+        if (!supplied)
+            check(PF_CHECKOUT_PARAM(in, index, in->current_time, in->time_step, in->time_scale, &local_));
+    }
+    ~Value() { if (def == &local_) PF_CHECKIN_PARAM(in_, &local_); }
+    Value(const Value&) = delete;
+    Value& operator=(const Value&) = delete;
+};
+
+double scale(PF_RationalScale s) {
+    return s.num > 0 && s.den ? double(s.num) / s.den : 1.0;
+}
+
+Params readParams(PF_InData* in, PF_ParamDef** supplied) {
+    Suite<PF_ColorParamSuite1> colors(in, kPFColorParamSuite, kPFColorParamSuiteVersion1);
+    Suite<PF_AngleParamSuite1> angles(in, kPFAngleParamSuite, kPFAngleParamSuiteVersion1);
+    Suite<PF_PointParamSuite1> points(in, kPFPointParamSuite, kPFPointParamSuiteVersion1);
+    auto get = [&](Index i) { return Value(in, supplied, i); };
+    auto slider = [&](Index i) { return get(i).def->u.fs_d.value; };
+    auto menu = [&](Index i) { return get(i).def->u.pd.value; };
+    auto on = [&](Index i) { return get(i).def->u.bd.value != 0; };
+    auto angle = [&](Index i) {
+        A_FpLong value{};
+        check(angles->PF_GetFloatingPointValueFromAngleDef(in->effect_ref, get(i).def, &value));
+        return value;
+    };
+    auto color = [&](Index i) {
+        PF_PixelFloat c{};
+        check(colors->PF_GetFloatingPointColorFromColorDef(in->effect_ref, get(i).def, &c));
+        return Color{c.red, c.green, c.blue};
+    };
+    Params p;
+    p.shape = Shape(menu(S01));
+    p.roundness = slider(S02) / 100;
+    p.color = color(S04);
+    p.size = slider(S05);
+    p.angle = angle(S07);
+    p.rotation = Rotation(menu(S08));
+    p.opacity = slider(S09) / 100;
+    p.spacingX = slider(G02);
+    p.spacingY = slider(G03);
+    A_FloatPoint center{};
+    check(points->PF_GetFloatingPointValueFromPointDef(in->effect_ref, get(G04).def, &center));
+    // AE already adjusts point controls for the preview resolution. The
+    // standalone renderer takes all distances in full-resolution pixels.
+    p.centerX = center.x / scale(in->downsample_x);
+    p.centerY = center.y / scale(in->downsample_y);
+    p.gridAngle = angle(G06);
+    p.sizeMode = SizeMode(menu(H01));
+    p.invertSample = on(H02);
+    p.mask = Mask(menu(M01));
+    p.invertMask = on(M04);
+    p.seed = get(R03).def->u.sd.value;
+    p.randomSize = slider(R04) / 100;
+    p.randomAngle = slider(R06);
+    p.randomOpacity = slider(R07) / 100;
+    p.randomX = slider(R08);
+    p.randomY = slider(R09);
+    p.randomHue = angle(R10);
+    p.randomSat = slider(R11) / 100;
+    p.randomValue = slider(R12) / 100;
+    p.transparent = on(B01);
+    p.background = color(B02);
+    return p;
+}
+
+bool empty(PF_LRect r) { return r.left >= r.right || r.top >= r.bottom; }
+
+PF_LRect intersect(PF_LRect a, PF_LRect b) {
+    PF_LRect r{std::max(a.left,b.left), std::max(a.top,b.top),
+               std::min(a.right,b.right), std::min(a.bottom,b.bottom)};
+    return empty(r) ? PF_LRect{} : r;
+}
+
+struct Frame {
+    Params params;
+    bool source = false;
+    bool custom = false;
+    bool mask = false;
+    bool selectedMask = false;
+};
+
+void preRender(PF_InData* in, PF_PreRenderExtra* extra) {
+    const auto request = extra->input->output_request;
+    auto* out = extra->output;
+    const double sx = scale(in->downsample_x);
+    const double sy = scale(in->downsample_y);
+    // A transparent input can still produce dots or a solid background.
+    // Content bounds must not depend on either the input alpha or the ROI.
+    const PF_LRect bounds{0, 0, A_long(std::ceil(in->width * sx)), A_long(std::ceil(in->height * sy))};
+    const auto tile = intersect(request.rect, bounds);
+    out->max_result_rect = bounds;
+    out->result_rect = tile;
+    if (empty(tile)) return;
+
+    auto frame = std::make_unique<Frame>();
+    frame->params = readParams(in, nullptr);
+    const auto& p = frame->params;
+    auto checkout = [&](Index layer, A_long id, PF_LRect r, PF_ChannelMask channels) {
+        PF_RenderRequest req = request;
+        req.rect = r;
+        req.channel_mask = channels;
+        PF_CheckoutResult result{};
+        check(extra->cb->checkout_layer(in->effect_ref, layer, id, &req,
+              in->current_time, in->time_step, in->time_scale, &result));
+        return result;
+    };
+    if (p.sizeMode != SizeMode::Fixed || p.mask == Mask::Default) {
+        auto region = tile;
+        if (p.sizeMode != SizeMode::Fixed) {
+            // A dot touching this tile may sample its center in a neighboring
+            // tile. Cover the largest rotated square and bilinear filter.
+            const double reach = std::clamp(p.size * (1 + p.randomSize), 0., 60000.) * std::sqrt(0.5);
+            if (!std::isfinite(reach)) throw PF_Err(PF_Err_BAD_CALLBACK_PARAM);
+            const auto dx = A_long(std::ceil(reach * sx)) + 2;
+            const auto dy = A_long(std::ceil(reach * sy)) + 2;
+            region = intersect({tile.left - dx, tile.top - dy, tile.right + dx, tile.bottom + dy}, bounds);
+        }
+        const auto channels = p.sizeMode == SizeMode::Luminance ? PF_ChannelMask_ARGB : PF_ChannelMask_ALPHA;
+        frame->source = !empty(checkout(Input, Input, region, channels).result_rect);
+    }
+    if (p.shape == Shape::Custom) {
+        // Discover the complete image before requesting pixels. The visible
+        // alpha bounds of a stamp must never vary with the destination tile.
+        const auto full = checkout(S03, Count, {}, PF_ChannelMask_ALPHA).max_result_rect;
+        if (!empty(full))
+            frame->custom = !empty(checkout(S03, S03, full, PF_ChannelMask_ALPHA).result_rect);
+    }
+    if (p.mask == Mask::Layer) {
+        const auto result = checkout(M02, M02, tile, PF_ChannelMask_ALPHA);
+        frame->mask = !empty(result.result_rect);
+        frame->selectedMask = frame->mask || (result.ref_width > 0 && result.ref_height > 0);
+    }
+    out->solid = !p.transparent;
+    out->delete_pre_render_data_func = [](void* data) { delete static_cast<Frame*>(data); };
+    out->pre_render_data = frame.release();
+}
+
+using Worlds = Suite<PF_WorldSuite2>;
+
+Depth depth(const Worlds& worlds, const PF_EffectWorld* world) {
+    PF_PixelFormat format{};
+    check(worlds->PF_GetPixelFormat(world, &format));
+    switch (format) {
+    case PF_PixelFormat_ARGB32:  return Depth::U8;
+    case PF_PixelFormat_ARGB64:  return Depth::U16;
+    case PF_PixelFormat_ARGB128: return Depth::F32;
+    default: throw PF_Err(PF_Err_BAD_CALLBACK_PARAM);
+    }
+}
+
+Image image(const Worlds& worlds, const PF_EffectWorld* world, bool smart) {
+    if (!world || !world->data || world->width <= 0 || world->height <= 0) return {};
+    return {world->data, int(world->width), int(world->height), world->rowbytes, depth(worlds, world),
+            smart ? int(world->origin_x) : 0, smart ? int(world->origin_y) : 0};
+}
+
+void draw(PF_InData* in, PF_OutData* out, const Worlds& worlds, const Params& params, const Inputs& inputs,
+          PF_EffectWorld* dst, bool smart) {
+    if (!dst || !dst->data || dst->width <= 0 || dst->height <= 0) return;
+    Output output{dst->data, int(dst->width), int(dst->height), dst->rowbytes, depth(worlds, dst),
+                  smart ? int(dst->origin_x) : 0, smart ? int(dst->origin_y) : 0};
+    if (!smart) {
+        const auto roi = intersect(dst->extent_hint, {0, 0, dst->width, dst->height});
+        if (empty(roi)) return;
+        const int bpp = output.depth == Depth::U8 ? 4 : output.depth == Depth::U16 ? 8 : 16;
+        output.data = static_cast<char*>(output.data) + roi.top * output.rowBytes + roi.left * bpp;
+        output.width = roi.right - roi.left;
+        output.height = roi.bottom - roi.top;
+        output.originX = roi.left;
+        output.originY = roi.top;
+    }
+    Control ctl{scale(in->downsample_x), scale(in->downsample_y),
+                [](void* ctx) { return PF_ABORT(static_cast<PF_InData*>(ctx)) != PF_Err_NONE; }, in};
+    switch (render(params, inputs, output, ctl)) {
+    case Status::Ok: return;
+    case Status::Cancelled: throw PF_Err(PF_Interrupt_CANCEL);
+    case Status::LimitExceeded:
+        strcpy_s(out->return_msg, Label(L"MY Dot 超出计算上限，请增大间距或减小点大小和随机偏移。",
+                                      "MY Dot exceeded its render limit. Increase spacing or reduce dot size and jitter."));
+        out->out_flags |= PF_OutFlag_DISPLAY_ERROR_MESSAGE;
+        throw PF_Err(PF_Err_BAD_CALLBACK_PARAM);
+    case Status::InvalidInput: throw PF_Err(PF_Err_BAD_CALLBACK_PARAM);
+    }
+}
+
+void smartRender(PF_InData* in, PF_OutData* out, PF_SmartRenderExtra* extra) {
+    const auto* frame = static_cast<const Frame*>(extra->input->pre_render_data);
+    if (!frame) return; // Empty request.
+    Worlds worlds(in, kPFWorldSuite, kPFWorldSuiteVersion2);
+    // All checked-out worlds are owned by AE until this selector returns.
+    auto pixels = [&](Index index) {
+        PF_EffectWorld* world = nullptr;
+        check(extra->cb->checkout_layer_pixels(in->effect_ref, index, &world));
+        return image(worlds, world, true);
+    };
+    Inputs inputs;
+    if (frame->source) inputs.source = pixels(Input);
+    if (frame->custom) inputs.custom = pixels(S03);
+    if (frame->mask) inputs.mask = pixels(M02);
+    // A selected layer can be completely transparent over the requested
+    // tile. A missing layer, in contrast, must bypass the mask.
+    constexpr PF_Pixel clear{};
+    if (frame->selectedMask && !inputs.mask.data)
+        inputs.mask = {&clear, 1, 1, sizeof(clear), Depth::U8};
+    PF_EffectWorld* dst = nullptr;
+    check(extra->cb->checkout_output(in->effect_ref, &dst));
+    draw(in, out, worlds, frame->params, inputs, dst, true);
+}
+
+void classicRender(PF_InData* in, PF_OutData* out, PF_ParamDef** values, PF_EffectWorld* dst) {
+    Worlds worlds(in, kPFWorldSuite, kPFWorldSuiteVersion2);
+    const auto params = readParams(in, values);
+    Inputs inputs;
+    inputs.source = image(worlds, &values[Input]->u.ld, false);
+    std::unique_ptr<Value> custom, mask;
+    if (params.shape == Shape::Custom) {
+        custom = std::make_unique<Value>(in, nullptr, S03);
+        inputs.custom = image(worlds, &custom->def->u.ld, false);
+    }
+    if (params.mask == Mask::Layer) {
+        mask = std::make_unique<Value>(in, nullptr, M02);
+        inputs.mask = image(worlds, &mask->def->u.ld, false);
+    }
+    draw(in, out, worlds, params, inputs, dst, false);
+}
+
+} // namespace
+
+// Earlier AE 2023 releases use the legacy registration callback. Both
+// registration paths and the Windows PiPL describe the same effect.
+extern "C" DllExport A_Err PluginDataEntryFunction(PF_PluginDataPtr data, PF_PluginDataCB callback,
+                                                   SPBasicSuite*, const char*, const char*) {
+    return callback(data, reinterpret_cast<const A_u_char*>(MYDOT_NAME),
+                    reinterpret_cast<const A_u_char*>(MYDOT_NAME), reinterpret_cast<const A_u_char*>(MYDOT_CATEGORY),
+                    reinterpret_cast<const A_u_char*>("EffectMain"), 'eFKT',
+                    MYDOT_SPEC_MAJOR, MYDOT_SPEC_MINOR, AE_RESERVED_INFO);
+}
+
+extern "C" DllExport A_Err PluginDataEntryFunction2(PF_PluginDataPtr data, PF_PluginDataCB2 callback,
+                                                    SPBasicSuite*, const char*, const char*) {
+    return callback(data, reinterpret_cast<const A_u_char*>(MYDOT_NAME),
+                    reinterpret_cast<const A_u_char*>(MYDOT_NAME), reinterpret_cast<const A_u_char*>(MYDOT_CATEGORY),
+                    reinterpret_cast<const A_u_char*>("EffectMain"), 'eFKT',
+                    MYDOT_SPEC_MAJOR, MYDOT_SPEC_MINOR, AE_RESERVED_INFO, reinterpret_cast<const A_u_char*>(""));
+}
+
+extern "C" DllExport PF_Err EffectMain(PF_Cmd cmd, PF_InData* in_data, PF_OutData* out,
+                                        PF_ParamDef* params[], PF_LayerDef* output, void* extra) {
+    try {
+        switch (cmd) {
+        case PF_Cmd_ABOUT: strcpy_s(out->return_msg, "MY Dot 0.1.0 (dev 1)\rCPU dot grid and halftone"); break;
+        case PF_Cmd_GLOBAL_SETUP: setupGlobal(in_data, out); break;
+        case PF_Cmd_GLOBAL_SETDOWN:
+            if (in_data->global_data) PF_DISPOSE_HANDLE(in_data->global_data);
+            out->global_data = nullptr;
+            break;
+        case PF_Cmd_PARAMS_SETUP: return setupParams(in_data, out);
+        case PF_Cmd_USER_CHANGED_PARAM:
+        case PF_Cmd_UPDATE_PARAMS_UI: updateUI(in_data, params); break;
+        case PF_Cmd_SMART_PRE_RENDER: preRender(in_data, static_cast<PF_PreRenderExtra*>(extra)); break;
+        case PF_Cmd_SMART_RENDER: smartRender(in_data, out, static_cast<PF_SmartRenderExtra*>(extra)); break;
+        case PF_Cmd_RENDER: classicRender(in_data, out, params, output); break;
+        default: break;
+        }
+        return PF_Err_NONE;
+    } catch (PF_Err err) {
+        return err;
+    } catch (const std::bad_alloc&) {
+        return PF_Err_OUT_OF_MEMORY;
+    } catch (...) {
+        return PF_Err_INTERNAL_STRUCT_DAMAGED;
+    }
+}
