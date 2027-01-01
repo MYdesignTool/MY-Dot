@@ -24,7 +24,8 @@ for row in rows:
         name=row[1]
         count,gpu,begin,end=map(int,row[2:])
         paths=[line.split(b"\t")[0] for line in trace[begin:end].splitlines()]
-        files["png-"+name] = sorted((root/"frames").glob(name+"-*.png"))
+        files["png-"+name] = sorted((root/"frames").glob(name+"-*.png"),
+                                     key=lambda f:int(f.stem.rsplit("-",1)[1]))
         check(len(files["png-"+name])==count and paths.count(b"cuda" if gpu else b"cpu")>=count
               and (b"cpu" if gpu else b"cuda") not in paths,name+" unmasked native dispatch")
         continue
@@ -55,6 +56,8 @@ for row in rows:
         check(simultaneous==1,"serial render never overlaps")
     if name == "device":
         check(simultaneous>=2,"CUDA and MFR overlap on distinct frames")
+    if name.startswith("gpuStamp"):
+        check(simultaneous>=2 and all(e[3:5]==(192,128) for e in events),name+" custom shape MFR overlap")
 
 
 def rgba(path):
@@ -116,6 +119,18 @@ if cuda:
         compare("software"+depth,"cpu"+depth,False,True)
         compare("cpu"+depth,"cuda"+depth,False)
         compare("png-cpu"+depth,"png-cuda"+depth,True)
+        compare("refStamp"+depth,"gpuStamp"+depth,False,True)
+        compare("png-refStamp"+depth,"png-gpuStamp"+depth,True)
+        stamp=files["png-gpuStamp"+depth]
+        hole=rgba(stamp[1]).getchannel("A")
+        filled=rgba(stamp[4]).getchannel("A")
+        dense=rgba(stamp[7]).getchannel("A")
+        check(hole.getpixel((95,64))==0 and filled.getpixel((95,64))>120
+              and dense.getextrema()[0]>0 and dense.getextrema()[1]>100,
+              depth+" bpc custom stamp animation and dense coverage")
+        minimum=rgba(stamp[-1]).getchannel("A").getextrema()
+        check(0<minimum[0]<255 and minimum[0]==minimum[1],
+              depth+" bpc 0.1 px uniform custom alpha")
         alpha = rgba(files["cuda"+depth][3]).getchannel("A")
         box = alpha.getbbox()
         check(box and box[0]>=140 and box[1]>=59 and box[2]<=340 and box[3]<=211

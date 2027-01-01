@@ -276,13 +276,37 @@ void compositing() {
     check(Mask::Layer, true, 0.4);
     inputs.mask = {};
     check(Mask::Layer, true, 1);
-    p.transparent = false;
-    p.background = {0, 0, 1};
-    auto solid = draw(p, inputs);
-    near(solid.alpha(50, 32), 1);
-    near(solid.at(50, 32)[1], 0.75);
-    near(solid.at(50, 32)[3], 0.25);
-    near(solid.at(32, 0)[3], 1);
+    p.onOriginal = true;
+    Frame<> blue(64, 64, {0.25f,0,0,0.25f});
+    inputs.source = blue.view();
+    const auto blended = draw(p,inputs);
+    near(blended.alpha(50,32),0.8125);
+    near(blended.at(50,32)[1],0.75);
+    near(blended.at(50,32)[3],0.0625);
+    near(blended.at(32,0)[3],0.25);
+    p.mask = Mask::Default;
+    p.invertMask = false;
+    near(draw(p,inputs).alpha(50,32),0.25+0.75*0.25*0.75);
+    p.size=0;
+    const auto original=draw(p,inputs);
+    for (int y=0;y<blue.h;++y) for (int x=0;x<blue.w;++x)
+        CHECK(original.at(x,y)==blue.at(x,y));
+    near(draw(p,inputs,8,8,{},62,62).alpha(1,1),.25);
+    near(draw(p,inputs,8,8,{},62,62).alpha(2,1),0);
+
+    // No clamping of HDR or negative floating RGB in the source. An empty
+    // custom layer still returns the original when the output mode asks for it.
+    Frame<> hdr(64,64,{.5f,1.25f,-.25f,0}), result(64,64);
+    p.size=48;
+    p.shape=Shape::Custom;
+    CHECK(render(p,{hdr.view()},result.target())==Status::Ok);
+    CHECK(result.at(32,32)==hdr.at(32,32));
+    p.shape=Shape::Rectangle;
+    p.mask=Mask::None;
+    CHECK(render(p,{hdr.view()},result.target())==Status::Ok);
+    near(result.alpha(32,32),.75);
+    near(result.at(32,32)[1],1.125);
+    near(result.at(32,32)[2],-.125);
 }
 
 void separateInputs() {
@@ -498,15 +522,18 @@ void straightDepth(double unity, T half) {
     check(44, {0.5 * edge, 0, 0, 1});
     check(48, {0, 0, 0, 0});
 
-    p.transparent = false;
-    p.background = {1, 1, 1};
+    p.onOriginal = true;
     CHECK(render(p, {source}, target) == Status::Ok);
-    check(32, {1, 0.5, 0.5, 1});
-    check(44, {1, 1 - 0.5 * edge, 1 - 0.5 * edge, 1});
-    check(48, {1, 1, 1, 1});
+    auto blueOverGrey = [&](int x, double dot) {
+        const double a = dot+(1-dot)*grey, c=(1-dot)*grey*grey;
+        check(x,{a,c/a,c/a,(c+dot)/a});
+    };
+    blueOverGrey(32,.5);
+    blueOverGrey(44,.5*edge);
+    blueOverGrey(48,0);
 
     // The same map contributes luminance times alpha, about 0.25.
-    p.transparent = true;
+    p.onOriginal = false;
     p.effector.enabled = true;
     p.effector.field = Field::Map;
     p.effector.opacity = 1;

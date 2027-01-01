@@ -25,10 +25,8 @@
 #include "MyDotVersion.h"
 #include "OverlayUI.h"
 #include "mydot/render.h"
-#ifdef MYDOT_CUDA
 #include "AE_EffectGPUSuites.h"
 #include "gpu/Device.h"
-#endif
 
 #include <algorithm>
 #include <cmath>
@@ -41,9 +39,7 @@ static_assert(MYDOT_VERSION == PF_VERSION(0, 1, 0, PF_Stage_DEVELOP, MYDOT_BUILD
 static_assert(MYDOT_FLAGS == (PF_OutFlag_CUSTOM_UI | PF_OutFlag_DEEP_COLOR_AWARE | PF_OutFlag_SEND_UPDATE_PARAMS_UI |
                              PF_OutFlag_USE_OUTPUT_EXTENT));
 static_assert(MYDOT_FLAGS2 == (PF_OutFlag2_SUPPORTS_SMART_RENDER | PF_OutFlag2_FLOAT_COLOR_AWARE |
-#ifdef MYDOT_CUDA
                               PF_OutFlag2_SUPPORTS_GPU_RENDER_F32 |
-#endif
                               PF_OutFlag2_SUPPORTS_THREADED_RENDERING |
                               PF_OutFlag2_PARAM_GROUP_START_COLLAPSED_FLAG));
 static_assert(sizeof(PF_Pixel) == 4 && sizeof(PF_Pixel16) == 8 && sizeof(PF_PixelFloat) == 16);
@@ -51,7 +47,7 @@ static_assert(sizeof(PF_Pixel) == 4 && sizeof(PF_Pixel16) == 8 && sizeof(PF_Pixe
 // AE array positions. Persistent disk IDs below are independent of position.
 enum Index {
     Input, BasicGroup, S01, S02, S03, S04, S05, S07, S08, S09,
-    G02, G03, G04, G06, H01, H02, M01, M02, M04, B01, B02, BasicEnd,
+    G02, G03, G04, G06, H01, H02, M01, M02, M04, B01, BasicEnd,
     RandomGroup, R03, R04, R06, R07, R08, R09, R10, R11, R12, RandomEnd,
     EffectorGroup, E01, E02, E03, E04, E05, E06, E07, E09, E11, E12, E13, E14, E15, EffectorEnd,
     Count
@@ -136,10 +132,8 @@ PF_Err setupParams(PF_InData* in_data, PF_OutData* out) {
     // AE supplies the native source selector (M03) as part of this layer control.
     PF_ADD_LAYER(Label(L"遮罩图层", "Mask Layer"), PF_LayerDefault_NONE, 402);
     PF_ADD_CHECKBOXX(Label(L"反转遮罩", "Invert Mask"), FALSE, 0, 404);
-    PF_ADD_CHECKBOXX(Label(L"透明背景", "Transparent Background"), TRUE, watch, 601);
-    def = {};
-    def.ui_flags = PF_PUI_DISABLED;
-    PF_ADD_COLOR(Label(L"背景颜色", "Background Color"), 0, 0, 0, 602);
+    static const Label backgrounds(L"在透明上|在原图层上", "On Transparent|On Original Layer");
+    PF_ADD_POPUPX(Label(L"背景", "Background"), 2, 1, backgrounds, 0, 601);
     def = {};
     PF_END_TOPIC(199);
 
@@ -242,7 +236,6 @@ void updateUI(PF_InData* in_data, PF_ParamDef* params[]) {
     enable(H02, params[H01]->u.pd.value != int(SizeMode::Fixed));
     enable(M02, params[M01]->u.pd.value == int(Mask::Layer));
     enable(M04, params[M01]->u.pd.value != int(Mask::None));
-    enable(B02, !params[B01]->u.bd.value);
     const bool enabled = params[E01]->u.bd.value != 0;
     const auto field = Field(params[E06]->u.pd.value);
     for (Index i : {E03, E06, E09, E11, E12, E13, E14, E15}) enable(i, enabled);
@@ -337,8 +330,14 @@ Params readParams(PF_InData* in, PF_ParamDef** supplied) {
     p.angle = angle(S07);
     p.rotation = Rotation(menu(S08));
     p.opacity = slider(S09) / 100;
-    p.spacingX = slider(G02);
-    p.spacingY = slider(G03);
+    // AE stores the lower bound as float even for a double-valued slider.
+    // Restore exactly 0.1 at that bound, without snapping animated values.
+    auto pitch = [&](Index i) {
+        const double value = slider(i);
+        return value == double(0.1f) ? 0.1 : value;
+    };
+    p.spacingX = pitch(G02);
+    p.spacingY = pitch(G03);
     point(G04, p.centerX, p.centerY);
     p.gridAngle = angle(G06);
     p.sizeMode = SizeMode(menu(H01));
@@ -354,8 +353,7 @@ Params readParams(PF_InData* in, PF_ParamDef** supplied) {
     p.randomHue = angle(R10);
     p.randomSat = slider(R11) / 100;
     p.randomValue = slider(R12) / 100;
-    p.transparent = on(B01);
-    p.background = color(B02);
+    p.onOriginal = menu(B01) == 2;
     auto& e = p.effector;
     e.enabled = on(E01);
     if (e.enabled) {
@@ -391,9 +389,7 @@ struct Frame {
     bool mask = false;
     bool selectedMask = false;
     bool map = false;
-#ifdef MYDOT_CUDA
     gpu::Work work{};
-#endif
 };
 
 bool needsMap(const Params& p) {
@@ -418,7 +414,7 @@ void preRender(PF_InData* in, PF_PreRenderExtra* extra) {
     auto* out = extra->output;
     const double sx = scale(in->downsample_x);
     const double sy = scale(in->downsample_y);
-    // A transparent input can still produce dots or a solid background.
+    // A transparent input can still produce dots.
     // Content bounds must not depend on either the input alpha or the ROI.
     const PF_LRect bounds{0, 0, A_long(std::ceil(in->width * sx)), A_long(std::ceil(in->height * sy))};
     const auto tile = intersect(request.rect, bounds);
@@ -440,9 +436,9 @@ void preRender(PF_InData* in, PF_PreRenderExtra* extra) {
     };
     const bool halftone = p.sizeMode != SizeMode::Fixed;
     const auto centers = halftone || needsMap(p) ? centerSamples(p, tile, sx, sy) : tile;
-    if (halftone || p.mask == Mask::Default) {
+    if (halftone || p.mask == Mask::Default || p.onOriginal) {
         const auto region = halftone ? intersect(centers, bounds) : tile;
-        const auto channels = p.sizeMode == SizeMode::Luminance ? PF_ChannelMask_ARGB : PF_ChannelMask_ALPHA;
+        const auto channels = p.onOriginal || p.sizeMode == SizeMode::Luminance ? PF_ChannelMask_ARGB : PF_ChannelMask_ALPHA;
         frame->source = !empty(checkout(Input, Input, region, channels).result_rect);
     }
     if (needsMap(p)) {
@@ -470,8 +466,7 @@ void preRender(PF_InData* in, PF_PreRenderExtra* extra) {
         frame->mask = !empty(result.result_rect);
         frame->selectedMask = frame->mask || (result.ref_width > 0 && result.ref_height > 0);
     }
-    out->solid = !p.transparent;
-#ifdef MYDOT_CUDA
+    out->solid = FALSE;
 #ifdef MYDOT_QA
     // Compare CPU and kernel under the same AE export engine to isolate
     // run-to-run variation when 16/32 bpc is encoded as an 8-bit TIFF.
@@ -487,7 +482,6 @@ void preRender(PF_InData* in, PF_PreRenderExtra* extra) {
 #ifdef MYDOT_QA
     qa::record("plan",extra->input->what_gpu,extra->input->gpu_data!=nullptr,out->flags,
                extra->input->bitdepth,in->current_time,int(p.shape));
-#endif
 #endif
     out->delete_pre_render_data_func = [](void* data) { delete static_cast<Frame*>(data); };
     out->pre_render_data = frame.release();
@@ -570,7 +564,6 @@ void smartRender(PF_InData* in, PF_OutData* out, PF_SmartRenderExtra* extra) {
     draw(in, out, worlds, frame->params, inputs, dst, true);
 }
 
-#ifdef MYDOT_CUDA
 using Devices = Suite<PF_GPUDeviceSuite1>;
 void deviceSetup(PF_InData* in, PF_OutData* out, PF_GPUDeviceSetupExtra* extra) {
     extra->output->gpu_data = nullptr;
@@ -609,7 +602,8 @@ void gpuRender(PF_InData* in, PF_SmartRenderExtra* extra) {
         void* address = nullptr;
         check(devices->GetGPUWorldData(in->effect_ref,w,&address));
         if (!address) throw PF_Err(PF_Err_BAD_CALLBACK_PARAM);
-        return {address,int(w->width),int(w->height),int(w->rowbytes),int(w->origin_x),int(w->origin_y)};
+        return {address,int(w->width),int(w->height),int(w->rowbytes),int(w->origin_x),int(w->origin_y),
+                request.bitdepth};
     };
     auto pixels = [&](Index i) {
         PF_EffectWorld* w = nullptr;
@@ -619,15 +613,32 @@ void gpuRender(PF_InData* in, PF_SmartRenderExtra* extra) {
     auto job = frame->work;
     job.selectedMask = frame->selectedMask;
     if (frame->source) job.source = pixels(Input);
+    if (frame->custom) job.custom = pixels(S03);
     if (frame->mask) job.mask = pixels(M02);
     if (frame->map) job.map = pixels(E07);
     PF_EffectWorld* dst = nullptr;
     check(extra->cb->checkout_output(in->effect_ref,&dst));
     job.dst = surface(dst);
-    if (job.dst.data && !gpu::render(request.gpu_data,info.contextPV,info.command_queuePV,job))
-        throw PF_Err(PF_Err_INTERNAL_STRUCT_DAMAGED);
+    if (!job.dst.data) return;
+    const auto bytes = gpu::scratchBytes(job.custom);
+    const auto cache = gpu::cacheBytes(job);
+    const auto aligned = (bytes+15u) & ~std::size_t(15);
+    void* memory = nullptr;
+    if (cache && !devices->AllocateDeviceMemory(in->effect_ref,request.device_index,
+                                                aligned+cache,&memory) && memory) {
+        job.cache = static_cast<char*>(memory)+aligned;
+    } else if (bytes) {
+        memory = nullptr;
+        check(devices->AllocateDeviceMemory(in->effect_ref,request.device_index,bytes,&memory));
+        if (!memory) throw PF_Err(PF_Err_OUT_OF_MEMORY);
+    }
+    if (bytes) job.pyramid = static_cast<gpu::Pyramid*>(memory);
+    auto cancel = [](void* ctx) { return PF_ABORT(static_cast<PF_InData*>(ctx)) != PF_Err_NONE; };
+    const auto result = gpu::render(request.gpu_data,info.contextPV,info.command_queuePV,job,cancel,in);
+    if (memory) check(devices->FreeDeviceMemory(in->effect_ref,request.device_index,memory));
+    if (result==gpu::Result::Cancelled) throw PF_Err(PF_Interrupt_CANCEL);
+    if (result!=gpu::Result::Ok) throw PF_Err(PF_Err_INTERNAL_STRUCT_DAMAGED);
 }
-#endif
 
 void classicRender(PF_InData* in, PF_OutData* out, PF_ParamDef** values, PF_EffectWorld* dst) {
     Worlds worlds(in, kPFWorldSuite, kPFWorldSuiteVersion2);
@@ -690,13 +701,11 @@ extern "C" DllExport PF_Err EffectMain(PF_Cmd cmd, PF_InData* in_data, PF_OutDat
         case PF_Cmd_UPDATE_PARAMS_UI: updateUI(in_data, params); break;
         case PF_Cmd_SMART_PRE_RENDER: preRender(in_data, static_cast<PF_PreRenderExtra*>(extra)); break;
         case PF_Cmd_SMART_RENDER: smartRender(in_data, out, static_cast<PF_SmartRenderExtra*>(extra)); break;
-#ifdef MYDOT_CUDA
         case PF_Cmd_GPU_DEVICE_SETUP: deviceSetup(in_data,out,static_cast<PF_GPUDeviceSetupExtra*>(extra)); break;
         case PF_Cmd_GPU_DEVICE_SETDOWN:
             gpu::dispose(static_cast<PF_GPUDeviceSetdownExtra*>(extra)->input->gpu_data);
             break;
         case PF_Cmd_SMART_RENDER_GPU: gpuRender(in_data,static_cast<PF_SmartRenderExtra*>(extra)); break;
-#endif
         case PF_Cmd_RENDER: classicRender(in_data, out, params, output); break;
         default: break;
         }

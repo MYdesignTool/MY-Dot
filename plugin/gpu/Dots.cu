@@ -8,8 +8,6 @@ struct Control {
     int layerWidth, layerHeight;
 };
 namespace detail {
-// Only analytic shapes are scheduled on CUDA.
-struct CustomShape { double aspectX=1, aspectY=1, meanAlpha=0; };
 
 inline float4& bgra(const Image& v, int x, int y) {
     auto* row = static_cast<char*>(v.data) + (long long)y*v.rowBytes;
@@ -18,14 +16,21 @@ inline float4& bgra(const Image& v, int x, int y) {
 
 inline Pixel pixelAt(const Image& v, int x, int y) {
     if (x<0 || y<0 || x>=v.width || y>=v.height) return {};
-    const float4 c = bgra(v,x,y);
+    float4 c = bgra(v,x,y);
     if (!isfinite(c.w) || c.w<=0) return {};
+    if (v.bitDepth==8) {
+        // Normalize the host's expanded byte values the same way as ARGB8
+        // before interpolating at subpixel centers.
+        auto decode=[](float f) { return floorf(unit(f)*255.f+.5f)/255.f; };
+        c=make_float4(decode(c.x),decode(c.y),decode(c.z),decode(c.w));
+    }
     const float a = unit(c.w);
     return {a,c.z*a,c.y*a,c.x*a};
 }
 }
 } // namespace mydot
 
+#include "Pyramid.cuh"
 #include "dot.h"
 
 namespace mydot::gpu {
@@ -44,61 +49,200 @@ inline float maskAt(const Work& job, int x, int y) {
     return job.p.invertMask ? 1-a : a;
 }
 
-// One block per tile. The first lanes prepare one stamp per candidate.
-// All pixels composite the same list in stable grid order, without atomics.
-extern "C" __global__ void mydotRender(Work job) {
-    __shared__ Item items[blockWidth*blockHeight];
-    const Params& p = job.p;
-    const int bx = blockIdx.x*blockWidth, by = blockIdx.y*blockHeight;
-    const double dx = (job.dst.originX+bx+blockWidth*0.5)/job.scaleX-p.centerX;
-    const double dy = (job.dst.originY+by+blockHeight*0.5)/job.scaleY-p.centerY;
-    Basis grid;
-    grid.c = job.gridC;
-    grid.s = job.gridS;
-    const double u = grid.c*dx+grid.s*dy, v = grid.c*dy-grid.s*dx;
-    const auto left = ceil((u-job.extentX)/p.spacingX);
-    const auto top = ceil((v-job.extentY)/p.spacingY);
-    const int cols = int(floor((u+job.extentX)/p.spacingX)-left+1);
-    const int rows = int(floor((v+job.extentY)/p.spacingY)-top+1);
-    const int lane = threadIdx.y*blockWidth+threadIdx.x;
-    const int count = rows*cols; // bounded by the host before scheduling
-    if (lane<count) {
-        const long long i = (long long)left+lane%cols, j = (long long)top+lane/cols;
-        const Random rng(i,j,p.seed);
+inline void finish(const Work& job,int x,int y,Pixel d) {
+    const int ox=job.dst.originX+x, oy=job.dst.originY+y;
+    d=composite(d,d.a>0 ? maskAt(job,ox,oy) : 1,job.p,job.source,ox,oy);
+    float4 out=d.a>0 ? make_float4(d.b/d.a,d.g/d.a,d.r/d.a,d.a) : make_float4(0,0,0,0);
+    if (job.dst.bitDepth==8) {
+        // Match the CPU packer at half-code ties before AE converts the
+        // floating-point GPU surface into the project's 8-bit channels.
+        auto encode=[](float v) { return floorf(unit(v)*255.f+.5f)/255.f; };
+        out=d.a<.5f/255 ? make_float4(0,0,0,0)
+                       : make_float4(encode(out.x),encode(out.y),encode(out.z),encode(d.a));
+    }
+    bgra(job.dst,x,y)=out;
+}
+
+inline bool emptyStamp(const Work& job) {
+    return job.p.shape==Shape::Custom && (!job.pyramid || !job.pyramid->count);
+}
+
+inline void fixedOutput(const Work& job,int x,int y,Pixel d) {
+    if (job.cache) static_cast<Pixel*>(job.cache)[y*job.cols+x]=d;
+    else finish(job,x,y,d);
+}
+
+// The mask and original stay in destination space even for a repeating stamp.
+extern "C" __global__ void mydotRepeat(Work job) {
+    const int x=blockIdx.x*blockDim.x+threadIdx.x, y=blockIdx.y*blockDim.y+threadIdx.y;
+    if (x>=job.dst.width || y>=job.dst.height) return;
+    const int k=(y%job.rows)*job.cols+x%job.cols;
+    finish(job,x,y,static_cast<const Pixel*>(job.cache)[k]);
+}
+
+// No displacement or per-dot variation. Compute the footprint only once for
+// the whole block, then gather just the cells that can touch each sample.
+extern "C" __global__ void mydotFixed(Work job) {
+    const Params& p=job.p;
+    const int x=job.startX+blockIdx.x*blockDim.x+threadIdx.x;
+    const int y=job.startY+blockIdx.y*blockDim.y+threadIdx.y;
+    const bool inside=job.cache ? (x<job.cols && y<job.rows) : (x<job.dst.width && y<job.dst.height);
+    if (job.mode==Mode::Blank || emptyStamp(job)) {
+        if (inside) fixedOutput(job,x,y,{});
+        return;
+    }
+    if (job.mode==Mode::Solid) {
+        if (inside) fixedOutput(job,x,y,{1,p.color.r,p.color.g,p.color.b});
+        return;
+    }
+    const double px=job.dst.originX+x+.5, py=job.dst.originY+y+.5;
+    const double dx=px*job.invScaleX-p.centerX, dy=py*job.invScaleY-p.centerY;
+    const double u=job.gridC*dx+job.gridS*dy, v=job.gridC*dy-job.gridS*dx;
+    const bool nearest=job.mode==Mode::Nearest;
+    const double firstX=nearest ? floor(u*job.invPitchX+.5) : ceil((u-job.extentX)/p.spacingX);
+    const double firstY=nearest ? floor(v*job.invPitchY+.5) : ceil((v-job.extentY)/p.spacingY);
+    if (nearest && p.shape==Shape::Circle && p.size*fmin(job.scaleX,job.scaleY)>=1.) {
+        if (!inside) return;
+        const double a=firstX*p.spacingX, b=firstY*p.spacingY;
+        const double cx=(p.centerX+(job.gridC*a-job.gridS*b))*job.scaleX;
+        const double cy=(p.centerY+(job.gridS*a+job.gridC*b))*job.scaleY;
+        const double xx=(px-cx)*job.invScaleX, yy=(py-cy)*job.invScaleY;
+        const double d=sqrt(xx*xx+yy*yy)-p.size*.5;
+        const float alpha=unit(float(p.opacity))*unit(float(.5-d*fmin(job.scaleX,job.scaleY)));
+        fixedOutput(job,x,y,{alpha,alpha*p.color.r,alpha*p.color.g,alpha*p.color.b});
+        return;
+    }
+    __shared__ Stamp stamp;
+    if (!threadIdx.x && !threadIdx.y) {
         const Control ctl{job.scaleX,job.scaleY,job.layerWidth,job.layerHeight};
-        const SpatialField field{p.effector,job.map};
-        const auto dot = place(p,ctl,job.source,grid,field,rng,i,j);
-        auto& item = items[lane];
-        item.opacity = 0;
-        if (dot.r>0 && dot.opacity>0) {
-            const auto style = shade(p,rng,dot);
-            item.cx = dot.cx;
-            item.cy = dot.cy;
-            const double scale = fmin(ctl.scaleX,ctl.scaleY);
-            const double radius = p.shape==Shape::Circle || p.shape==Shape::Star
-                                ? dot.r : dot.r*1.414213562373096;
-            item.bound = fmax(radius+0.5/scale,1.414213562373096/scale);
-            item.opacity = dot.opacity;
-            item.color = style.color;
-            item.stamp = Stamp(p,CustomShape{},dot.r,style.angle,ctl);
-        }
+        const double angle=p.shape==Shape::Circle ? 0 :
+                           p.angle+(p.rotation==Rotation::Fixed ? 0 : p.gridAngle);
+        stamp=Stamp(p,CustomShape(job.pyramid),p.size*.5,angle,ctl);
     }
     __syncthreads();
-
-    const int x = bx+threadIdx.x, y = by+threadIdx.y;
-    if (x>=job.dst.width || y>=job.dst.height) return;
-    const int ox = job.dst.originX+x, oy = job.dst.originY+y;
+    if (!inside) return;
+    const int cols=nearest ? 1 : int(floor((u+job.extentX)/p.spacingX)-firstX+1);
+    const int rows=nearest ? 1 : int(floor((v+job.extentY)/p.spacingY)-firstY+1);
     Pixel d{};
-    for (int k=0; k<count; ++k) {
-        const auto& s = items[k];
-        if (s.opacity<=0) continue;
-        const double px=(ox+0.5-s.cx)/job.scaleX, py=(oy+0.5-s.cy)/job.scaleY;
-        if (fabs(px)>s.bound || fabs(py)>s.bound) continue;
-        const float a = s.opacity*s.stamp.coverage(px,py);
-        if (a>0) over(d,s.color,a);
+    for (int j=0;j<rows;++j) {
+        const double b=(firstY+j)*p.spacingY;
+        for (int i=0;i<cols;++i) {
+            const double a=(firstX+i)*p.spacingX;
+            const double cx=(p.centerX+(job.gridC*a-job.gridS*b))*job.scaleX;
+            const double cy=(p.centerY+(job.gridS*a+job.gridC*b))*job.scaleY;
+            const float alpha=unit(float(p.opacity))*stamp.coverage((px-cx)*job.invScaleX,(py-cy)*job.invScaleY);
+            if (alpha>0) over(d,p.color,alpha);
+        }
     }
-    d = composite(d,maskAt(job,ox,oy),p);
-    bgra(job.dst,x,y) = d.a>0 ? make_float4(d.b/d.a,d.g/d.a,d.r/d.a,d.a)
-                              : make_float4(0,0,0,0);
+    fixedOutput(job,x,y,d);
 }
+
+// Both raster paths must use the same geometric support and draw order.
+template<bool clip>
+inline void makeItem(Item& item,const Work& job,const Control& ctl,const SpatialField& field,
+                     Basis grid,long long i,long long j,int bx=0,int by=0) {
+    const Params& p=job.p;
+    const Random rng(i,j,p.seed);
+    const auto dot=place(p,ctl,job.source,grid,field,rng,i,j);
+    item.opacity=0;
+    if (dot.r<=0 || dot.opacity<=0) return;
+    const double scale=fmin(ctl.scaleX,ctl.scaleY);
+    const double r=p.shape==Shape::Circle || p.shape==Shape::Star
+                   ? dot.r : dot.r*1.414213562373096;
+    const double bound=fmax(r+0.5/scale,1.414213562373096/scale);
+    if (clip) {
+        const double tx=dot.cx-job.dst.originX-bx-.5, ty=dot.cy-job.dst.originY-by-.5;
+        if (tx+bound*ctl.scaleX<=0 || tx-bound*ctl.scaleX>=blockDim.x ||
+            ty+bound*ctl.scaleY<=0 || ty-bound*ctl.scaleY>=blockDim.y) return;
+    }
+    const auto style=shade(p,rng,dot);
+    item.cx=dot.cx; item.cy=dot.cy; item.bound=bound;
+    item.color=style.color; item.opacity=dot.opacity;
+    item.stamp=Stamp(p,CustomShape(job.pyramid),dot.r,style.angle,ctl);
+}
+
+inline void paint(Pixel& d,const Item& s,double ox,double oy,const Work& job) {
+    if (s.opacity<=0) return;
+    const double px=(ox-s.cx)*job.invScaleX, py=(oy-s.cy)*job.invScaleY;
+    if (fabs(px)>s.bound || fabs(py)>s.bound) return;
+    const float a=s.opacity*s.stamp.coverage(px,py);
+    if (a>0) over(d,s.color,a);
+}
+
+// Prepare each visible grid cell once per frame, including jitter, field
+// evaluation, halftone lookup, HSV conversion and rotation.
+extern "C" __global__ void mydotCells(Work job) {
+    const int k=blockIdx.x*blockDim.x+threadIdx.x;
+    if (k>=job.cols*job.rows || emptyStamp(job)) return;
+    Basis grid;
+    grid.c=job.gridC; grid.s=job.gridS;
+    const Control ctl{job.scaleX,job.scaleY,job.layerWidth,job.layerHeight};
+    const SpatialField field{job.p.effector,job.map};
+    makeItem<false>(static_cast<Item*>(job.cache)[k],job,ctl,field,grid,
+                    (long long)job.firstX+k%job.cols,(long long)job.firstY+k/job.cols);
+}
+
+extern "C" __global__ void mydotCached(Work job) {
+    const int x=blockIdx.x*blockDim.x+threadIdx.x, y=blockIdx.y*blockDim.y+threadIdx.y;
+    if (x>=job.dst.width || y>=job.dst.height) return;
+    if (emptyStamp(job)) { finish(job,x,y,{}); return; }
+    const double ox=job.dst.originX+x+.5, oy=job.dst.originY+y+.5;
+    const double dx=ox*job.invScaleX-job.p.centerX, dy=oy*job.invScaleY-job.p.centerY;
+    const double u=job.gridC*dx+job.gridS*dy, v=job.gridC*dy-job.gridS*dx;
+    const int left=max(0,int(ceil((u-job.reachX)*job.invPitchX)-job.firstX));
+    const int top=max(0,int(ceil((v-job.reachY)*job.invPitchY)-job.firstY));
+    const int right=min(job.cols-1,int(floor((u+job.reachX)*job.invPitchX)-job.firstX));
+    const int bottom=min(job.rows-1,int(floor((v+job.reachY)*job.invPitchY)-job.firstY));
+    Pixel d{};
+    for (int j=top;j<=bottom;++j) {
+        const auto* row=static_cast<const Item*>(job.cache)+j*job.cols;
+        for (int i=left;i<=right;++i) paint(d,row[i],ox,oy,job);
+    }
+    finish(job,x,y,d);
+}
+
+// Rasterize in bounded, row-major batches. All lanes, including those beyond
+// a clipped edge, participate in each barrier until the tile is finished.
+extern "C" __global__ void mydotRender(Work job) {
+    extern __shared__ Item items[];
+    const Params& p=job.p;
+    const int bx=job.startX+blockIdx.x*blockDim.x, by=job.startY+blockIdx.y*blockDim.y;
+    const int x=bx+threadIdx.x, y=by+threadIdx.y;
+    const bool inside=x<job.dst.width && y<job.dst.height;
+    if (emptyStamp(job)) {
+        if (inside) finish(job,x,y,{});
+        return;
+    }
+    const double dx=(job.dst.originX+bx+blockDim.x*.5)*job.invScaleX-p.centerX;
+    const double dy=(job.dst.originY+by+blockDim.y*.5)*job.invScaleY-p.centerY;
+    Basis grid;
+    grid.c=job.gridC;
+    grid.s=job.gridS;
+    const double u=grid.c*dx+grid.s*dy, v=grid.c*dy-grid.s*dx;
+    const double left=ceil((u-job.extentX)/p.spacingX);
+    const double top=ceil((v-job.extentY)/p.spacingY);
+    const int cols=int(floor((u+job.extentX)/p.spacingX)-left+1);
+    const int rows=int(floor((v+job.extentY)/p.spacingY)-top+1);
+    const int lane=threadIdx.y*blockDim.x+threadIdx.x;
+    const int lanes=blockDim.x*blockDim.y;
+    const int count=rows*cols;
+    const Control ctl{job.scaleX,job.scaleY,job.layerWidth,job.layerHeight};
+    const SpatialField field{p.effector,job.map};
+    const double ox=job.dst.originX+x+.5, oy=job.dst.originY+y+.5;
+    Pixel d{};
+    for (int start=0;start<count;start+=lanes) {
+        const int n=min(lanes,count-start);
+        if (lane<n) {
+            const long long i=(long long)left+(start+lane)%cols;
+            const long long j=(long long)top+(start+lane)/cols;
+            makeItem<true>(items[lane],job,ctl,field,grid,i,j,bx,by);
+        }
+        __syncthreads();
+        if (inside) for (int k=0;k<n;++k) paint(d,items[k],ox,oy,job);
+        if (start+lanes<count) __syncthreads();
+    }
+    if (inside) finish(job,x,y,d);
+}
+
+static_assert(sizeof(Item)<=itemBytes,"Update host shared memory size");
 } // namespace mydot::gpu

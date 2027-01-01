@@ -106,9 +106,10 @@
         set(401,2);
         frame("unmasked");
         set(101,1);
-        set(601,0); set(602,[0,1,0,1]);
+        set(601,2);
         frame("background");
         set(601,1);
+        log(["backgroundMenu",prop(601).minValue,prop(601).maxValue,prop(601).value].join("\t"));
 
         var probe = comp.layers.addNull();
         var slider = probe.property("ADBE Effect Parade").addProperty("ADBE Slider Control").property(1);
@@ -174,6 +175,28 @@
         set(202,64); set(203,64); set(105,40); set(301,2);
         frame("luma");
         set(302,1); frame("lumaInv");
+
+        var partial=sub("MY Dot - partial input");
+        rect(partial,96,128,48,64,50);
+        var halfBlue=sub("MY Dot - reference foreground");
+        halfBlue.layers.addSolid([0,0,1],"blue",192,128,1)
+            .property("ADBE Transform Group").property("ADBE Opacity").setValue(50);
+        var nativePartial=sub("MY Dot - reference partial");
+        nativePartial.layers.add(partial);
+        nativePartial.layers.add(halfBlue);
+        comp=sub("MY Dot - over original");
+        attach(comp.layers.add(partial));
+        set(401,2); set(202,64); set(203,64); set(105,24);
+        set(109,50); set(104,[0,0,1,1]);
+        for (j=0;j<depths.length;++j) {
+            app.project.bitsPerChannel=depths[j];
+            set(601,1); frame("clearDots"+depths[j]);
+            set(601,2); frame("overInput"+depths[j]);
+            nativePartial.saveFrameToPng(0,new File(root+"frames/nativePartial"+depths[j]+".png"));
+            set(401,1); frame("maskedInput"+depths[j]); set(401,2);
+            set(601,1); frame("clearAgain"+depths[j]);
+        }
+        app.project.bitsPerChannel=8;
 
         var grey = sub("MY Dot - translucent grey");
         grey.layers.addSolid([0.5,0.5,0.5],"grey",192,128,1).property("ADBE Transform Group")
@@ -306,11 +329,11 @@
         if (!app.project || app.project.file || app.project.dirty || app.project.numItems) throw Error("Expected clean project");
         engine();
         comp = app.project.items.addComp("MY Dot - Orbit", 960, 540, 1, 4, 30);
-        attach(comp.layers.addSolid([1,1,1], "MY Dot", 960, 540, 1));
+        attach(comp.layers.addSolid([0.017,0.045,0.111], "MY Dot", 960, 540, 1));
         set(101,3); set(102,38); set(105,4); set(202,21); set(203,21); set(206,-23);
         prop(104).setValue([0.13,0.78,1,1]);
         set(504,9); set(506,6); set(510,6);
-        set(601,0); prop(602).setValue([0.017,0.045,0.111,1]);
+        set(601,2);
         set(701,1); set(706,3); set(709,355); set(712,90); set(713,160);
         prop(703).setValueAtTime(0,350); prop(703).setValueAtTime(2,850); prop(703).setValueAtTime(4,350);
         comp.time = 2;

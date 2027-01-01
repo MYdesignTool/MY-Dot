@@ -30,8 +30,8 @@ with os.add_dll_directory(str(dll.resolve().parent)):
     src = root/"plugin/gpu/Dots.cu"
     flags = [b"--std=c++17",b"--gpu-architecture=compute_75",b"--fmad=false",
              b"--device-as-default-execution-space"]
-    headers = [root/"include/mydot/params.h",src.parent/"Work.h",
-               *(root/"src"/name for name in ("sampling.h","stamp.h","dot.h"))]
+    headers = [root/"include/mydot/params.h",src.parent/"Work.h",src.parent/"Pyramid.cuh",
+               *(root/"src"/name for name in ("sampling.h","stamp.h","dot.h","alpha_math.h"))]
     names = [b"mydot/params.h"]+[f.name.encode() for f in headers[1:]]
     check(nv.nvrtcCreateProgram(c.byref(program),src.read_bytes(),src.name.encode(),
                                 len(names),strings([f.read_bytes() for f in headers]),strings(names)))
@@ -42,7 +42,9 @@ with os.add_dll_directory(str(dll.resolve().parent)):
             print(log.decode(errors="replace"),file=sys.stderr)
         check(status)
         code = result("PTX")
-        if b".extern .func" in code or b".entry mydotRender(" not in code:
+        kernels=(b"mydotRender",b"mydotFixed",b"alphaBounds",b"alphaLayout",b"alphaScale",
+                 b"mydotCells",b"mydotCached",b"mydotRepeat")
+        if b".extern .func" in code or any(b".entry "+k+b"(" not in code for k in kernels):
             raise RuntimeError("Kernel entry missing or PTX requires an external device function")
     finally:
         check(nv.nvrtcDestroyProgram(c.byref(program)))

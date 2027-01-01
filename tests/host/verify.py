@@ -51,7 +51,7 @@ def close_values(expected, actual):
 def verify():
     check("JSX complete", rows[-1] == ["complete"])
     ids = [101,102,103,104,105,107,108,109,202,203,204,206,301,302,401,402,404,
-           503,504,506,507,508,509,510,511,512,601,602,
+           503,504,506,507,508,509,510,511,512,601,
            701,702,703,704,705,706,707,709,711,712,713,714,715]
     launch = json.loads((folder/"launch.json").read_text(encoding="utf-8-sig"))
     prefix = launch["matchName"] + "-"
@@ -62,24 +62,26 @@ def verify():
               controls and controls[0] == ["6","6","1","1"])
         paths = {p:sum(r.startswith(p+"\t") for r in trace) for p in ("cpu","cuda")}
         metrics["render_callbacks"] = paths
-        check("native render dispatch and custom shape CPU path",
-              paths["cpu"]>0 and (paths["cuda"]>0)==launch["cudaRequested"])
+        check("native render dispatch including custom shapes",
+              paths["cuda" if launch["cudaRequested"] else "cpu"]>0 and
+              paths["cpu" if launch["cudaRequested"] else "cuda"]==0)
         if launch["cudaRequested"]:
             plans = [list(map(int,r.split("\t")[2:8])) for r in trace if r.startswith("plan\t")]
-            check("custom shapes fall back, analytic shapes reach CUDA at all depths",
-                  any(shape==6 and flags==0 for _,_,flags,_,_,shape in plans)
-                  and all(not flags & 2 for _,_,flags,_,_,shape in plans if shape==6)
+            check("custom and analytic shapes reach CUDA",
+                  any(shape==6 and flags & 2 for _,_,flags,_,_,shape in plans)
+                  and all(flags & 2 for _,_,flags,_,_,shape in plans if shape==6)
                   and {depth for _,_,flags,depth,_,_ in plans if flags & 2} == {8,16,32})
     ordered = [r for r in rows if r[0] == "param" and r[2].startswith(prefix)]
     properties = {"MY Dot-" + r[2][len(prefix):]:r[3:] for r in ordered}
     layout = [int(r[2][len(prefix):]) for r in ordered]
     check("three groups with background in basic settings",
-          layout == [100,*ids[:17],601,602,199,500,*ids[17:26],599,700,*ids[28:],799]
+          layout == [100,*ids[:17],601,199,500,*ids[17:26],599,700,*ids[27:],799]
           and properties["MY Dot-0100"][0] in ("基础设置","Basic Settings"))
-    check("41 native properties including bundled layer sources",
+    check("40 native properties including bundled layer sources",
           all("MY Dot-%04d" % i in properties for i in ids))
     check("control names", properties["MY Dot-0101"][0] in ("形状", "Shape") and
-          properties["MY Dot-0601"][0] in ("透明背景", "Transparent Background"))
+          properties["MY Dot-0601"][0] in ("背景", "Background") and
+          properties["MY Dot-0601"][1]=="1" and "MY Dot-0602" not in properties)
     changes = [r[1:] for r in rows if r[0] == "set"]
     failed = [row for row in changes if not close_values(row[1], row[2])]
     metrics["parameter_mismatches"] = failed
@@ -101,8 +103,32 @@ def verify():
     check("no assigned layer bypasses mask", same("custom","unassignedMask"))
     check("external alpha independent of stamp", a("mask",32,48) == a("inverted",160,48) == 255 and
           a("mask",160,48) == a("inverted",32,48) == 0 and same("custom","unmasked"))
-    check("background", frame("background").getpixel((64,64)) == (0,255,0,255)
+    check("background", frame("background").getpixel((64,64)) == (255,255,255,255)
           and frame("background").getpixel((96,64)) == (0,0,255,255))
+    check("exactly two background entries",["backgroundMenu","1","2","1"] in rows)
+    for depth in ("8","16","32"):
+        clear="clearDots"+depth
+        orig="overInput"+depth
+        masked="maskedInput"+depth
+        check(depth+" bpc source-over, mask only dots, restore transparent",
+              same(clear,"clearAgain"+depth) and a(clear,60)==0 and a(orig,130)==0
+              and abs(a(orig,32)-191)<=1 and abs(a(orig,60)-128)<=1
+              and abs(a(orig,160)-128)<=1 and abs(a(masked,32)-159)<=2
+              and a(masked,160)==0 and a(masked,60)==a(orig,60))
+        # AE exports premultiplied PNG samples here and may apply viewer
+        # exposure at 32 bpc. Verify against a native stack at the same depth.
+        actual=frame(orig).getpixel((32,64))
+        native=frame("nativePartial"+depth).getpixel((32,64))
+        metrics.setdefault("source_over",{})[depth] = dict(
+            result=actual,native=native,delta=[c-v for c,v in zip(actual,native)])
+        # At 8 bpc AE's native two-layer blend adds two red codes (66).
+        # Retain that discrepancy above. Use the higher precision 16 bpc
+        # composite and the exact 8-bit premultiplied result as independent
+        # controls. Both 8 and 16 bpc are exported without viewer exposure.
+        reference=frame("nativePartial16").getpixel((32,64)) if depth=="8" else native
+        check(depth+" bpc blue over translucent red vs 16/32 bpc native stack",
+              all(abs(c-v)<=1 for c,v in zip(actual,reference)) and actual[2]>actual[0]>0)
+    check("8 bpc premultiplied output",frame("overInput8").getpixel((32,64))==(64,0,128,192))
     check("rotation modes", all(not same("rotation"+i,"rotation"+j) for i,j in ("12","13","23")))
     check("seed and time", same("seed77","seed77again") and not same("seed77","seed78"))
     check("luminance diameter", abs(area("luma")/area("shape1") - .25**2) < .005 and

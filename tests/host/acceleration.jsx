@@ -18,8 +18,10 @@
         var comp = app.project.items.addComp(label,w,h,1,count/24,24);
         // Each fixed-size test needs a distinct input cache key. Only alpha
         // is sampled in these cases, so changing red cannot affect output.
-        var red=variant ? .41 : label==="serial" ? .25 : label==="parallel" ? .5 : .75;
-        var layer = comp.layers.addSolid([red,0.66,0.22], "target-"+label,w,h,1);
+        var red=label==="serial" ? .25 : (label==="parallel" ? .5 : .75);
+        // Exact 8-bit source values outside the mask avoid measuring TIFF
+        // dithering across the entire untouched background on 16/32-bpc runs.
+        var layer = comp.layers.addSolid(variant ? [.4,.6,.2] : [red,.66,.22], "target-"+label,w,h,1);
         var fx = layer.property("ADBE Effect Parade").addProperty(name);
         if (!fx || fx.matchName !== name) throw Error("Missing QA effect");
         function p(n) { return fx.property(name+"-"+("0000"+n).slice(-4)); }
@@ -49,7 +51,7 @@
                 p(101).setValueAtTime(t,1+i%5);
                 p(706).setValueAtTime(t,1+(i*3)%5);
                 p(301).setValueAtTime(t,1+i%3);
-                p(601).setValueAtTime(t,i%2);
+                p(601).setValueAtTime(t,i%2 ? 1 : 2);
                 p(108).setValueAtTime(t,1+i%3);
                 p(404).setValueAtTime(t,i===7 ? 1 : 0);
             }
@@ -58,10 +60,59 @@
         }
         return comp;
     }
-    var testComp=null, turns=0;
-    function render(label,depth,count,cuda,mfr,variant) {
+    function animatedStamp(count) {
+        var comp=app.project.items.addComp("custom stress",192,128,1,count/24,24);
+        var texture=app.project.items.addComp("animated alpha",257,173,1,count/24,24);
+        function part(x,y,w,h,a) {
+            var l=texture.layers.addSolid([1,.25,0],"part",w,h,1);
+            var xf=l.property("ADBE Transform Group");
+            xf.property("ADBE Position").setValue([x,y]);
+            xf.property("ADBE Opacity").setValue(a);
+            return l;
+        }
+        part(57,78,38,96,100);
+        part(141,38,134,16,50);
+        part(190,88,36,100,75);
+        part(106,128,136,20,100);
+        part(123,85,92,68,100).inPoint=4/24;
+        var l=comp.layers.addSolid([.22,.63,.84],"grid",192,128,1);
+        var stamp=comp.layers.add(texture);
+        stamp.enabled=false;
+        var fx=l.property("ADBE Effect Parade").addProperty(name);
+        function p(n) { return fx.property(name+"-"+("0000"+n).slice(-4)); }
+        p(101).setValue(6); p(103).setValue(stamp.index);
+        p(104).setValue([.5,.9,.21,1]); p(109).setValue(69);
+        p(401).setValue(2);
+        for (var i=0;i<count;++i) {
+            var t=i/24, dense=i>=6;
+            p(206).setValueAtTime(t,13.5);
+            p(105).setValueAtTime(t,dense ? 1.25 : 23);
+            p(202).setValueAtTime(t,dense ? .5 : 28);
+            p(203).setValueAtTime(t,dense ? .625 : 24);
+            p(204).setValueAtTime(t,[94.75+i*.13,64.375+i*.11]);
+            p(504).setValueAtTime(t,dense ? 11 : 0);
+            p(506).setValueAtTime(t,dense ? 27 : 0);
+            p(601).setValueAtTime(t,i%3===0 ? 2 : 1);
+        }
+        // Keep the final frame at the actual host minimum. Use explicit
+        // key indices so no temporal interpolation can change the pitch.
+        p(206).setValueAtKey(count,0);
+        p(105).setValueAtKey(count,.24);
+        p(202).setValueAtKey(count,p(202).minValue);
+        p(203).setValueAtKey(count,p(203).minValue);
+        p(504).setValueAtKey(count,0);
+        p(506).setValueAtKey(count,0);
+        log(["stampPitch",p(103).value,p(202).minValue,p(203).minValue,
+             p(202).keyValue(count),p(203).keyValue(count),
+             p(202).valueAtTime((count-1)/24,false),p(203).valueAtTime((count-1)/24,false)].join("\t"));
+        if (p(103).value!==1 || Math.abs(p(202).valueAtTime((count-1)/24,false)-.1)>.000001 ||
+            Math.abs(p(203).valueAtTime((count-1)/24,false)-.1)>.000001) throw Error("Invalid stamp or pitch");
+        return comp;
+    }
+    var testComp=null, denseComp=null, turns=0;
+    function render(label,depth,count,cuda,mfr,variant,stress) {
         app.project.bitsPerChannel=depth;
-        var reference=variant && !cuda && label.indexOf("cpu")===0;
+        var reference=(variant && !cuda && label.indexOf("cpu")===0) || (stress && !cuda);
         $.setenv("MYDOT_QA_FORCE_CPU",reference ? "1" : "0");
         var engine=(cuda || reference) ? GpuAccelType.CUDA : GpuAccelType.SOFTWARE;
         app.project.gpuAccelType=engine;
@@ -70,11 +121,16 @@
         app.purge(PurgeTarget.IMAGE_CACHES); // RAM image cache of this isolated process
         // Reuse the composition and its animated input for every depth.
         if (variant && !testComp) testComp=scene(label,depth,count,true);
-        var comp=variant ? testComp : scene(label,depth,count,false);
-        if (variant) {
+        if (stress && !denseComp) denseComp=animatedStamp(count);
+        var comp;
+        if (stress) comp=denseComp;
+        else if (variant) comp=testComp;
+        else comp=scene(label,depth,count,false);
+        if (stress && (comp.width!==192 || comp.height!==128)) throw Error("Invalid stress comp");
+        if (variant || stress) {
             var fx=comp.layer(2).property("ADBE Effect Parade").property(name);
             fx.property(name+"-0107").setValue(23+360*turns++);
-            log(["config",label,fx.property(name+"-0401").value,fx.property(name+"-0402").value,
+            if (variant) log(["config",label,fx.property(name+"-0401").value,fx.property(name+"-0402").value,
                  fx.property(name+"-0707").value].join("\t"));
         }
         var queue=app.project.renderQueue;
@@ -89,9 +145,10 @@
              before,offset(),new Date().getTime()-start,Number(item.status===RQItemStatus.DONE)].join("\t"));
         if (item.status!==RQItemStatus.DONE) throw Error("Incomplete "+label);
         item.remove();
-        if (variant && (cuda || reference)) {
+        if ((variant || stress) && (cuda || reference)) {
             // Independently exercise the full unmasked frame before TIFF conversion.
-            fx.property(name+"-0401").setValue(2);
+            if (variant) fx.property(name+"-0401").setValue(2);
+            else fx.property(name+"-0107").setValue(23+360*turns++);
             var startPng=offset();
             for (var k=0;k<count;++k) {
                 var path=root+"frames/"+label+"-"+k+".png";
@@ -103,7 +160,7 @@
                 if (new File(path).length<100) throw Error("Incomplete "+path);
             }
             log(["png",label,count,cuda?1:0,startPng,offset()].join("\t"));
-            fx.property(name+"-0401").setValue(3);
+            if (variant) fx.property(name+"-0401").setValue(3);
         }
     }
     app.beginSuppressDialogs();
@@ -118,6 +175,8 @@
                 render("software"+depths[j],depths[j],10,false,false,true);
                 render("cpu"+depths[j],depths[j],10,false,true,true);
                 render("cuda"+depths[j],depths[j],10,true,true,true);
+                render("refStamp"+depths[j],depths[j],12,false,true,false,true);
+                render("gpuStamp"+depths[j],depths[j],12,true,true,false,true);
             }
         }
         log("complete");

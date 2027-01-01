@@ -17,7 +17,7 @@ bool validParams(const Params& p, const Control& ctl) {
                      p.centerX,p.centerY,p.gridAngle,p.randomSize,p.randomAngle,
                      p.randomOpacity,p.randomX,p.randomY,p.randomHue,p.randomSat,p.randomValue})
         if (!std::isfinite(v) || std::abs(v) > 1e12) return false;
-    for (float v : {p.color.r,p.color.g,p.color.b,p.background.r,p.background.g,p.background.b})
+    for (float v : {p.color.r,p.color.g,p.color.b})
         if (!std::isfinite(v)) return false;
     const auto& e = p.effector;
     if (e.enabled && (!std::isfinite(e.diameter) || e.diameter < 0)) return false;
@@ -161,7 +161,7 @@ struct Renderer {
                 Pixel d = buffer[y*tileW+x];
                 // Mask the composite once so overlaps cannot amplify the mask.
                 const float m = d.a ? maskAt(t.x+x,t.y+y) : 1;
-                write(out,t.x+x,t.y+y,composite(d,m,p));
+                write(out,t.x+x,t.y+y,composite(d,m,p,in.source,out.originX+t.x+x,out.originY+t.y+y));
             }
         }
     }

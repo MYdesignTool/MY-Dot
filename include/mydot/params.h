@@ -53,8 +53,7 @@ struct Params {
     double randomX = 0, randomY = 0;
     double randomHue = 0, randomSat = 0, randomValue = 0;
 
-    bool transparent = true;
-    Color background{0, 0, 0};
+    bool onOriginal = false;
     Effector effector{};
 };
 

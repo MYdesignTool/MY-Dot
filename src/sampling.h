@@ -54,11 +54,14 @@ inline void over(Pixel& dst, Color color, float a) {
     dst = {a+dst.a*(1-a), color.r*a+dst.r*(1-a), color.g*a+dst.g*(1-a), color.b*a+dst.b*(1-a)};
 }
 
-inline Pixel composite(Pixel d, float mask, const Params& p) {
+inline Pixel composite(Pixel d, float mask, const Params& p, const Image& source, int x, int y) {
     d = {d.a*mask,d.r*mask,d.g*mask,d.b*mask};
-    if (!p.transparent) {
+    // Only the dots are masked. The original can itself be translucent,
+    // cropped or HDR. Composite in premultiplied space exactly once.
+    if (p.onOriginal && d.a < 1) {
+        const auto base = pixelAt(source,x-source.originX,y-source.originY);
         const float b = 1-d.a;
-        d = {1,d.r+b*p.background.r,d.g+b*p.background.g,d.b+b*p.background.b};
+        d = {d.a+b*base.a,d.r+b*base.r,d.g+b*base.g,d.b+b*base.b};
     }
     return d;
 }

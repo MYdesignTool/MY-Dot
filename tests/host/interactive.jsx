@@ -203,7 +203,7 @@
         effect = layer.property("ADBE Effect Parade").addProperty($.global.myDotName);
         if (!effect || effect.matchName !== $.global.myDotName) throw Error("MY Dot missing");
         set(104,[0.23,0.51,0.83,1]); set(105,4); set(202,20); set(203,20);
-        set(601,0); set(602,[0.03,0.065,0.12,1]);
+        set(601,2);
         set(701,1); set(703,160); set(704,0); set(706,1); set(707,map.index); set(706,2);
         set(709,240);
         compId = comp.id; layerId = layer.id; itemCount = app.project.numItems;

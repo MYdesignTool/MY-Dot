@@ -39,12 +39,11 @@ if(AE_SDK_ROOT)
         message(FATAL_ERROR "Set AE_SDK_ROOT to the SDK folder containing Headers and Resources")
     endif()
     option(MYDOT_QA "Use an isolated test identity, never distribute this build" OFF)
-    option(MYDOT_CUDA "Build the optional NVIDIA CUDA SmartFX path" OFF)
-    set(pipl "${CMAKE_CURRENT_BINARY_DIR}/MyDot-${MYDOT_QA}-${MYDOT_CUDA}.rc")
+    set(pipl "${CMAKE_CURRENT_BINARY_DIR}/MyDot-${MYDOT_QA}-GPU.rc")
     add_custom_command(OUTPUT "${pipl}"
         COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${CMAKE_CXX_COMPILER}"
             "-DSDK=${AE_SDK_ROOT}" "-DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/plugin/MyDot.r" "-DQA=${MYDOT_QA}"
-            "-DCUDA=${MYDOT_CUDA}" "-DOUTPUT=${pipl}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/PiPL.cmake"
+            "-DOUTPUT=${pipl}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/PiPL.cmake"
         DEPENDS plugin/MyDot.r plugin/MyDotVersion.h cmake/PiPL.cmake "${pipl_tool}"
                 "${AE_SDK_ROOT}/Resources/AE_General.r" "${AE_SDK_ROOT}/Headers/AE_EffectVers.h"
         VERBATIM)
@@ -52,29 +51,32 @@ if(AE_SDK_ROOT)
     target_include_directories(MyDot SYSTEM PRIVATE "${AE_SDK_ROOT}/Headers"
         "${AE_SDK_ROOT}/Headers/SP" "${AE_SDK_ROOT}/Util")
     target_link_libraries(MyDot PRIVATE mydot_core)
-    if(MYDOT_CUDA)
-        set(MYDOT_NVRTC "" CACHE FILEPATH "Path to the 64-bit NVIDIA NVRTC DLL")
-        if(NOT EXISTS "${MYDOT_NVRTC}")
-            message(FATAL_ERROR "Set MYDOT_NVRTC to the NVRTC DLL with its matching builtins alongside")
+    # One plug-in. Select CPU or CUDA at runtime.
+    if(NOT MYDOT_NVRTC AND DEFINED ENV{CUDA_PATH})
+        file(GLOB nvrtc_candidates "$ENV{CUDA_PATH}/bin/nvrtc64_*.dll")
+        if(nvrtc_candidates)
+            list(GET nvrtc_candidates 0 MYDOT_NVRTC)
         endif()
-        find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
-        set(ptx "${CMAKE_CURRENT_BINARY_DIR}/DotsPTX.h")
-        add_custom_command(OUTPUT "${ptx}"
-            COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/cmake/nvrtc.py" "${MYDOT_NVRTC}" "${ptx}"
-            DEPENDS cmake/nvrtc.py "${MYDOT_NVRTC}" plugin/gpu/Dots.cu plugin/gpu/Work.h
-                    include/mydot/params.h src/sampling.h src/stamp.h src/dot.h
-            VERBATIM)
-        add_library(mydot_cuda STATIC plugin/gpu/Device.cpp "${ptx}")
-        target_include_directories(mydot_cuda PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-        target_link_libraries(mydot_cuda PUBLIC mydot_core)
-        target_link_libraries(MyDot PRIVATE mydot_cuda)
-        target_compile_definitions(MyDot PRIVATE MYDOT_CUDA)
-        if(BUILD_TESTING)
-            add_executable(mydot_cuda_tests tests/cuda.cpp)
-            target_link_libraries(mydot_cuda_tests PRIVATE mydot_cuda)
-            add_test(NAME cuda_pixels COMMAND mydot_cuda_tests)
-            set_tests_properties(cuda_pixels PROPERTIES SKIP_RETURN_CODE 77)
-        endif()
+    endif()
+    if(NOT EXISTS "${MYDOT_NVRTC}")
+        message(FATAL_ERROR "Set MYDOT_NVRTC to the NVRTC DLL with its matching builtins alongside")
+    endif()
+    find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
+    set(ptx "${CMAKE_CURRENT_BINARY_DIR}/DotsPTX.h")
+    add_custom_command(OUTPUT "${ptx}"
+        COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/cmake/nvrtc.py" "${MYDOT_NVRTC}" "${ptx}"
+        DEPENDS cmake/nvrtc.py "${MYDOT_NVRTC}" plugin/gpu/Dots.cu plugin/gpu/Work.h
+                include/mydot/params.h src/sampling.h src/stamp.h src/dot.h src/alpha_math.h plugin/gpu/Pyramid.cuh
+        VERBATIM)
+    add_library(mydot_cuda STATIC plugin/gpu/Device.cpp "${ptx}")
+    target_include_directories(mydot_cuda PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+    target_link_libraries(mydot_cuda PUBLIC mydot_core)
+    target_link_libraries(MyDot PRIVATE mydot_cuda)
+    if(BUILD_TESTING)
+        add_executable(mydot_cuda_tests tests/cuda.cpp)
+        target_link_libraries(mydot_cuda_tests PRIVATE mydot_cuda)
+        add_test(NAME cuda_pixels COMMAND mydot_cuda_tests)
+        set_tests_properties(cuda_pixels PROPERTIES SKIP_RETURN_CODE 77)
     endif()
     option(MYDOT_PANEL_PROBE "Instrument viewer callbacks in an isolated test build" OFF)
     if(MYDOT_PANEL_PROBE)

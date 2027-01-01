@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pixels.h"
+#include "alpha_math.h"
 
 #include <vector>
 
@@ -19,12 +20,7 @@ struct AlphaPlane {
     }
 
     float sample(double u, double v) const {
-        const double x = std::clamp(u*width-0.5, 0., double(width-1));
-        const double y = std::clamp(v*height-0.5, 0., double(height-1));
-        const int i = int(x), j = int(y);
-        const int k = std::min(i+1,width-1), l = std::min(j+1,height-1);
-        return lerp(lerp(get(i,j),get(k,j),float(x-i)),
-                    lerp(get(i,l),get(k,l),float(x-i)),float(y-j));
+        return samplePlane(*this,u,v);
     }
 };
 
@@ -37,25 +33,6 @@ struct CustomSampler {
         if (blend <= 0) return fine->sample(u,v);
         if (blend >= 1) return coarse->sample(u,v);
         return lerp(fine->sample(u,v),coarse->sample(u,v),blend);
-    }
-};
-
-// A destination texel covers [index*src/dst, (index+1)*src/dst). Split
-// partial boundary pixels so odd dimensions don't bias the last row/column.
-struct Footprint {
-    int first, last;
-    double firstWeight, lastWeight;
-
-    Footprint(int index, int src, int dst) {
-        const auto a = std::int64_t(index)*src, b = a+src;
-        first = int(a/dst);
-        last = int((b-1)/dst);
-        firstWeight = 1-double(a%dst)/dst;
-        lastWeight = double(b-std::int64_t(last)*dst)/dst;
-    }
-
-    double weight(int i) const {
-        return i == first ? firstWeight : (i == last ? lastWeight : 1);
     }
 };
 
@@ -98,17 +75,8 @@ struct CustomShape {
             for (int y = 0; y < dst.height; ++y) {
                 if (y % 16 == 0 && cancelled(ctl)) return Status::Cancelled;
                 const Footprint rows(y,src.height,dst.height);
-                for (int x = 0; x < dst.width; ++x) {
-                    const Footprint cols(x,src.width,dst.width);
-                    double sum = 0;
-                    for (int j = rows.first; j <= rows.last; ++j) {
-                        double row = 0;
-                        for (int i = cols.first; i <= cols.last; ++i)
-                            row += cols.weight(i)*src.get(i,j);
-                        sum += rows.weight(j)*row;
-                    }
-                    dst.data[y*dst.width+x] = float(norm*sum);
-                }
+                for (int x=0; x<dst.width; ++x)
+                    dst.data[y*dst.width+x] = areaSample(src,rows,Footprint(x,src.width,dst.width),norm);
             }
             levels.push_back(std::move(dst));
         }

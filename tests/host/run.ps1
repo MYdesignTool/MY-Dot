@@ -8,6 +8,7 @@ param(
     [switch]$Interactive,
     [switch]$QA,
     [switch]$Acceleration,
+    [switch]$Performance,
     [switch]$Cuda,
     [switch]$PanelProbe
 )
@@ -25,11 +26,13 @@ if ($binaryFile.Name -ne $fileName) { throw "Expected $fileName for this test id
 $hash = (Get-FileHash -LiteralPath $binaryFile.FullName).Hash
 if ($Acceleration -and (!$QA -or $PanelProbe -or $Interactive)) { throw 'Acceleration tests require QA only.' }
 if ($Cuda -and (!$QA -or $PanelProbe -or $Interactive)) { throw 'CUDA tests require QA only.' }
+if ($Performance -and (!$Cuda -or $Acceleration)) { throw 'Performance tests require -QA -Cuda without -Acceleration.' }
 if ($Interactive -and $PanelProbe) { throw 'Choose either interactive or automated panel verification.' }
 $useViewer = $Interactive -or $PanelProbe
 $fixture = if ($useViewer) { 'interactive.jsx' } else { 'entry.jsx' }
 $verifier = if ($PanelProbe) { 'probe.py' } else { 'verify.py' }
 if ($Acceleration) { $fixture='acceleration.jsx'; $verifier='accelerate.py' }
+if ($Performance) { $fixture='performance.jsx'; $verifier='performance.py' }
 $testLink = Join-Path $plugins "MyDotTest-$runId"
 $testPlugin = Join-Path $testLink $fileName
 $before = @(Get-Process -Name AfterFX -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
@@ -122,7 +125,13 @@ try {
     if ($QA) { $options.Environment.MYDOT_RENDER_LOG = Join-Path $folder 'render.tsv' }
     if ($PanelProbe) { $options.Environment.MYDOT_PANEL_LOG = Join-Path $folder 'panel.jsonl' }
     $proc = Start-Process -FilePath $hostExe.FullName -WorkingDirectory $hostExe.DirectoryName -ArgumentList "-m -s ""$.evalFile(new File('$scriptPath'));""" -PassThru -WindowStyle $style @options
-    if ($before -contains $proc.Id -or $proc.StartTime -lt $start.AddSeconds(-1) -or
+    # The image path may not be available immediately after CreateProcess.
+    for ($attempt=0; $attempt -lt 60 -and !$proc.HasExited; ++$attempt) {
+        $proc.Refresh()
+        if ($proc.Path -eq $hostExe.FullName) { break }
+        Start-Sleep -Milliseconds 50
+    }
+    if ($proc.HasExited -or $before -contains $proc.Id -or $proc.StartTime -lt $start.AddSeconds(-1) -or
         $proc.Path -ne $hostExe.FullName) { throw 'Cannot verify ownership of AE process' }
     $record.ownedPid = $proc.Id
     Save-Run

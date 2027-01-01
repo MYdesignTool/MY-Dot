@@ -7,6 +7,8 @@
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <chrono>
+#include <string_view>
 #include <stdexcept>
 #include <vector>
 
@@ -16,6 +18,8 @@ namespace {
 struct Driver {
     HMODULE lib=LoadLibraryExW(L"nvcuda.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
     void *context=nullptr, *device=nullptr, *input=nullptr, *output=nullptr;
+    gpu::Pyramid* pyramid=nullptr;
+    void* cache=nullptr;
 
     template<class... Args> void call(const char* name, Args... args) {
         int (*f)(Args...);
@@ -26,7 +30,7 @@ struct Driver {
 
     ~Driver() {
         gpu::dispose(device);
-        // The standalone test owns the context and both its allocations.
+        // The standalone test owns the context and all its allocations.
         if (context) {
             try { call("cuCtxDestroy_v2",context); }
             catch (...) { std::cerr << "Context teardown failed\n"; }
@@ -44,17 +48,21 @@ constexpr int width=139, height=91, pitch=144;
 constexpr size_t bytes=pitch*height*sizeof(Pixel);
 constexpr int stride=pitch*sizeof(Pixel);
 
-void exercise(Driver& driver) {
+void initialize(Driver& driver) {
     driver.call("cuInit",0u);
     driver.call("cuCtxCreate_v2",&driver.context,0u,0);
     driver.device=gpu::create(driver.context);
     check(driver.device!=nullptr,"Module setup");
+    driver.call("cuMemAlloc_v2",&driver.cache,size_t(gpu::cacheLimit+256));
+}
+
+void exercise(Driver& driver) {
     driver.call("cuMemAlloc_v2",&driver.input,bytes);
     driver.call("cuMemAlloc_v2",&driver.output,bytes);
     std::vector<Pixel> source(pitch*height), cpu(source), gpuResult(source);
     for (int k=0;k<pitch*height;++k) {
         const float a=(k%17)/16.f;
-        source[k]={a,.125f,.875f,(k%11)/10.f};
+        source[k]={a,k%7 ? .125f : 2.75f,k%13 ? .875f : -.25f,(k%11)/10.f};
         std::reverse_copy(source[k].begin(),source[k].end(),gpuResult[k].begin());
     }
     driver.call("cuMemcpyHtoD_v2",driver.input,gpuResult.data(),bytes);
@@ -63,16 +71,20 @@ void exercise(Driver& driver) {
     gpu::Work w{};
     Params p;
     p.shape=Shape::Custom;
-    check(!gpu::prepare(w,p,1,1,160,110),"Custom must fall back");
+    check(gpu::prepare(w,p,1,1,160,110),"Custom on GPU");
+    const gpu::Surface texture{driver.input,width,height,stride,2,4};
+    driver.call("cuMemAlloc_v2",&driver.pyramid,gpu::scratchBytes(texture));
     p.shape=Shape::Circle;
     p.spacingX=p.spacingY=.1;
-    check(!gpu::prepare(w,p,1,1,160,110),"Dense grid must fall back");
+    check(gpu::prepare(w,p,1,1,160,110),"Dense grid on GPU");
+    check(w.mode==gpu::Mode::Solid,"Opaque overlapping circles");
 
+    int cached=0, periodic=0;
     float peak=0;
-    for (int n=0;n<75;++n) {
+    for (int n=0;n<168;++n) {
         const double sx=n%3==0 ? .5 : 1, sy=n%4==0 ? .5 : 1;
         const int lx=int(160/sx), ly=int(110/sy);
-        p.shape=Shape(1+n%5);
+        p.shape=n<75 ? Shape(1+n%5) : (n<100 ? Shape::Custom : Shape(1+n%6));
         p.mask=Mask(1+n%3);
         p.sizeMode=SizeMode(1+(n/5)%3);
         p.rotation=Rotation(1+(n/3)%3);
@@ -83,8 +95,7 @@ void exercise(Driver& driver) {
         p.color={.14f,.98f,.75f};
         p.angle=31.25;
         p.opacity=.71;
-        p.transparent=n%3!=0;
-        p.background={.56f,.12f,.93f};
+        p.onOriginal=n%2==0;
         p.centerX=76.25/sx;
         p.centerY=43.5/sy;
         p.spacingX=12;
@@ -102,35 +113,248 @@ void exercise(Driver& driver) {
         e.diameter=95;
         e.falloff=n%4 ? .74 : 0;
         e.size=.62; e.opacity=.19; e.rotation=177; e.hue=91;
-        check(render(p,{img,{},img,img},dst,{sx,sy,nullptr,nullptr,lx,ly})==Status::Ok,"CPU render");
+        if (n>=90) {
+            p.randomX=p.randomY=.25;
+            p.spacingX=.6; p.spacingY=.83; p.size=1.72;
+        }
+        if (n>=100) {
+            p.randomAngle=p.randomSize=p.randomOpacity=p.randomSat=p.randomHue=p.randomValue=0;
+            p.randomX=p.randomY=0; p.rotation=Rotation::Fixed;
+            p.sizeMode=SizeMode::Fixed; e.enabled=false;
+        }
+        if (n>=120) {
+            p.size=n>=132 ? .35 : 5.5;
+            p.spacingX=19.25; p.spacingY=18.375;
+        }
+        if (n>=144) {
+            p.gridAngle=0;
+            p.spacingX=n<156 ? 8 : .5;
+            p.spacingY=n<156 ? 6 : .75;
+            p.size=n<156 ? 3.37 : 1.52;
+            p.centerX=n<156 ? -7.125 : -7.487; p.centerY=17.25;
+        }
+        check(render(p,{img,img,img,img},dst,{sx,sy,nullptr,nullptr,lx,ly})==Status::Ok,"CPU render");
         check(gpu::prepare(w,p,sx,sy,lx,ly),"Unexpected CPU fallback");
         w.source=w.mask=w.map={driver.input,width,height,stride,2,4};
         w.selectedMask=1;
+        if (p.shape==Shape::Custom) { w.custom=texture; w.pyramid=driver.pyramid; }
         w.dst={driver.output,width,height,stride,7,5};
-        check(gpu::render(driver.device,driver.context,nullptr,w),"GPU render");
-        driver.call("cuMemcpyDtoH_v2",gpuResult.data(),driver.output,bytes);
-        for (int y=0;y<height;++y) for (int x=0;x<width;++x) {
-            const int k=y*pitch+x;
-            for (int ch=0;ch<4;++ch) {
-                const float error=std::abs(cpu[k][ch]-gpuResult[k][3-ch]);
-                if (!(error<=.00001f)) {
-                    std::cerr << "case " << n << " at " << x << "," << y << " ch " << ch
-                              << " CPU " << cpu[k][ch] << " CUDA " << gpuResult[k][3-ch] << '\n';
-                    throw std::runtime_error("Straight F32 pixel mismatch");
+        auto compare=[&]() {
+            check(gpu::render(driver.device,driver.context,nullptr,w)==gpu::Result::Ok,"GPU render");
+            driver.call("cuMemcpyDtoH_v2",gpuResult.data(),driver.output,bytes);
+            for (int y=0;y<height;++y) for (int x=0;x<width;++x) {
+                const int k=y*pitch+x;
+                for (int ch=0;ch<4;++ch) {
+                    const float error=std::abs(cpu[k][ch]-gpuResult[k][3-ch]);
+                    if (!(error<=.00001f)) {
+                        std::cerr << "case " << n << " at " << x << "," << y << " ch " << ch
+                                  << " CPU " << cpu[k][ch] << " CUDA " << gpuResult[k][3-ch] << '\n';
+                        throw std::runtime_error("Straight F32 pixel mismatch");
+                    }
+                    peak=std::max(peak,error);
                 }
-                peak=std::max(peak,error);
             }
+        };
+        compare();
+        if (const auto count=gpu::cacheBytes(w)) {
+            check(count<=gpu::cacheLimit,"Cache size");
+            w.cache=driver.cache;
+            auto* guard=static_cast<char*>(driver.cache)+count;
+            driver.call("cuMemsetD8_v2",guard,(unsigned char)0xa5,size_t(256));
+            compare();
+            std::array<unsigned char,256> tail{};
+            driver.call("cuMemcpyDtoH_v2",tail.data(),guard,tail.size());
+            check(std::all_of(tail.begin(),tail.end(),[](auto v){return v==0xa5;}),"Cache overflow");
+            if (w.mode==gpu::Mode::General) ++cached;
+            else ++periodic;
         }
     }
-    std::cout << "PASS 75 FP32 comparisons, peak absolute error " << peak << '\n';
+    check(cached==90 && periodic==24,"Cache paths not exercised");
+    std::cout << "PASS 168 FP32 comparisons + " << cached << " cached + " << periodic
+              << " periodic, peak absolute error " << peak << '\n';
+}
+
+void stress(Driver& driver) {
+    // Odd oversized alpha, padding, an off-center crop, and a one-pixel
+    // filament. The first mip uses a stride larger than two.
+    constexpr int sw=2071, sh=1091, sp=2080;
+    std::vector<Pixel> alpha(sp*sh), packed(sp*sh);
+    for (int y=26;y<1081;++y) for (int x=7;x<2060;++x) {
+        const float a=x==77 || y==1050 ? 1.f : ((x+y*7)%29)/32.f;
+        alpha[y*sp+x][0]=packed[y*sp+x][3]=a;
+    }
+    void* pixels=nullptr;
+    driver.call("cuMemAlloc_v2",&pixels,packed.size()*sizeof(Pixel));
+    driver.call("cuMemcpyHtoD_v2",pixels,packed.data(),packed.size()*sizeof(Pixel));
+    const gpu::Surface tex{pixels,sw,sh,sp*16,0,0};
+    const auto size=gpu::scratchBytes(tex);
+    gpu::Pyramid* scratch=nullptr;
+    driver.call("cuMemAlloc_v2",&scratch,size+256);
+    driver.call("cuMemsetD8_v2",scratch,(unsigned char)0xa5,size+256);
+    const Image image{alpha.data(),sw,sh,sp*16,Depth::F32};
+    std::vector<Pixel> ref(pitch*height), result(ref);
+    const Output out{ref.data(),width,height,stride,Depth::F32,0,0,AlphaMode::Straight};
+    Params p;
+    p.shape=Shape::Custom; p.mask=Mask::None;
+    p.gridAngle=-11.37; p.spacingX=18.37; p.spacingY=20.03;
+    p.color={.3f,.5f,.7f}; p.size=13.225; p.angle=78.6;
+    gpu::Work w{};
+    auto setup=[&]() {
+        check(gpu::prepare(w,p,1,1,width,height),"Stress dispatch");
+        w.dst={driver.output,width,height,stride,0,0};
+        w.custom=tex; w.pyramid=scratch;
+    };
+    auto compare=[&](Image stamp) {
+        check(render(p,{{},stamp},out)==Status::Ok,"Stress CPU");
+        check(gpu::render(driver.device,driver.context,nullptr,w)==gpu::Result::Ok,"Stress CUDA");
+        driver.call("cuMemcpyDtoH_v2",result.data(),driver.output,bytes);
+        for (int y=0;y<height;++y) for (int x=0;x<width;++x) for (int c=0;c<4;++c) {
+            const int k=y*pitch+x;
+            check(std::abs(ref[k][c]-result[k][3-c])<=1e-5,"Stress pixel mismatch");
+        }
+    };
+    setup();
+    compare(image);
+    p.size=.28; setup(); compare(image);
+    p.randomAngle=27;
+    p.size=13;
+    setup();
+    check(gpu::cacheBytes(w)>0,"Stamp cache");
+    w.cache=driver.cache;
+    compare(image);
+    // Clear alpha must discard the previous frame's descriptors and cache.
+    driver.call("cuMemsetD8_v2",pixels,(unsigned char)0,packed.size()*sizeof(Pixel));
+    compare({});
+    w.custom={}; w.pyramid=nullptr;
+    compare({});
+    driver.call("cuMemcpyHtoD_v2",pixels,packed.data(),packed.size()*sizeof(Pixel));
+    p.size=1.06; p.spacingX=.1; p.spacingY=.1; p.opacity=.04;
+    p.randomAngle=38; p.randomSize=.06;
+    setup();
+    int polls=0;
+    auto cancel=[](void* ctx) { return ++*static_cast<int*>(ctx)==2; };
+    check(gpu::render(driver.device,driver.context,nullptr,w,cancel,&polls)==gpu::Result::Cancelled
+          && polls==2,"Cancel between launches");
+    compare(image);
+    const auto replay=result;
+    for (int i=0;i<5;++i) {
+        check(gpu::render(driver.device,driver.context,nullptr,w)==gpu::Result::Ok,"Repeated launch");
+        driver.call("cuMemcpyDtoH_v2",result.data(),driver.output,bytes);
+        for (int y=0;y<height;++y)
+            check(std::equal(result.begin()+y*pitch,result.begin()+y*pitch+width,
+                             replay.begin()+y*pitch),"Unstable replay");
+    }
+    // One 4K frame represents over 829 million grid cells. Check both an
+    // independent CPU crop and the farthest pixel, with very low opacity
+    // so a blank or accidentally solid output cannot satisfy the test.
+    constexpr int fw=3840, fh=2160;
+    void* large=nullptr;
+    driver.call("cuMemAlloc_v2",&large,size_t(fw)*fh*sizeof(Pixel));
+    p.randomAngle=p.randomSize=0;
+    p.gridAngle=0; p.centerX=1900.37; p.centerY=900.125;
+    p.size=10; p.opacity=.0002;
+    const Output crop{ref.data(),3,3,stride,Depth::F32,fw-3,fh-3,AlphaMode::Straight};
+    check(render(p,{{},image},crop)==Status::Ok && ref[0][0]>.01f && ref[0][0]<.99f,"Dense crop");
+    check(gpu::prepare(w,p,1,1,fw,fh),"4K custom pitch");
+    w.dst={large,fw,fh,fw*16,0,0}; w.custom=tex; w.pyramid=scratch;
+    check(gpu::cacheBytes(w)==sizeof(Pixel),"Decimal pitch period");
+    w.cache=driver.cache;
+    for (int i=0;i<4;++i) {
+        check(gpu::render(driver.device,driver.context,nullptr,w)==gpu::Result::Ok,"4K minimum pitch");
+        for (int y=0;y<3;++y) {
+            const auto start=static_cast<char*>(large)+((fh-3+y)*fw+fw-3)*sizeof(Pixel);
+            driver.call("cuMemcpyDtoH_v2",result.data(),start,3*sizeof(Pixel));
+            for (int x=0;x<3;++x) for (int c=0;c<4;++c)
+                check(std::abs(ref[y*pitch+x][c]-result[x][3-c])<1e-5,"4K crop mismatch");
+        }
+    }
+    p.spacingX=.1000001;
+    check(gpu::prepare(w,p,1,1,fw,fh),"Near decimal pitch");
+    w.dst={large,fw,fh,fw*16,0,0};
+    check(!gpu::cacheBytes(w),"Animated pitch snapped");
+    std::array<unsigned char,256> tail{};
+    driver.call("cuMemcpyDtoH_v2",tail.data(),reinterpret_cast<char*>(scratch)+size,tail.size());
+    check(std::all_of(tail.begin(),tail.end(),[](auto v){return v==0xa5;}),"Scratch overflow");
+    std::cout << "PASS custom mip, alpha reset, 0.1 px pitch, cancellation, replay, 4K crop and guard bytes\n";
+}
+
+void benchmark(Driver& driver) {
+    struct Scene { const char* name; int w, h; double pitch, size; Shape shape; };
+    constexpr Scene scenes[]={
+        {"1080-circle",1920,1080,20,10,Shape::Circle},
+        {"1080-star",1920,1080,12,10,Shape::Star},
+        {"4k-circle",3840,2160,20,10,Shape::Circle},
+        {"4k-dense",3840,2160,6,3,Shape::Circle},
+        {"4k-star",3840,2160,12,10,Shape::Star},
+        {"1080-custom",1920,1080,12,10,Shape::Custom},
+        {"ultra-circle",512,288,.5,1.5,Shape::Circle},
+        {"ultra-custom",512,288,.5,1.5,Shape::Custom},
+        {"ultra-star",512,288,.8,1.8,Shape::Star}
+    };
+    constexpr int side=512;
+    std::vector<Pixel> pattern(side*side);
+    for (int y=17;y<401;++y) for (int x=53;x<475;++x)
+        pattern[y*side+x][0]=x<160 || y<83 ? 1.f : x>360 || y>315 ? .5f : 0.f;
+    const Image custom{pattern.data(),side,side,side*16,Depth::F32};
+    std::vector<Pixel> pixels(3840*2160);
+    driver.call("cuMemAlloc_v2",&driver.output,pixels.size()*sizeof(Pixel));
+    driver.call("cuMemAlloc_v2",&driver.input,pattern.size()*sizeof(Pixel));
+    std::vector<Pixel> texels(pattern);
+    for (auto& texel:texels) std::reverse(texel.begin(),texel.end());
+    driver.call("cuMemcpyHtoD_v2",driver.input,texels.data(),texels.size()*sizeof(Pixel));
+    const gpu::Surface texture{driver.input,side,side,side*16,0,0};
+    driver.call("cuMemAlloc_v2",&driver.pyramid,gpu::scratchBytes(texture));
+    std::cout << "scene,device,first_ms,median_ms,alpha_mean\n";
+    for (const auto& scene:scenes) {
+        Params p;
+        p.mask=Mask::None;
+        p.spacingX=p.spacingY=scene.pitch;
+        p.size=scene.size;
+        p.centerX=scene.w*.5+.37;
+        p.centerY=scene.h*.5+.125;
+        p.shape=scene.shape;
+        if (p.shape==Shape::Star) {
+            p.randomX=p.randomY=scene.pitch*.14;
+            p.randomSize=.21; p.randomHue=37; p.randomAngle=58;
+            p.gridAngle=17.5; p.opacity=.72; p.color={.17f,.73f,.95f};
+            auto& e=p.effector;
+            e.enabled=true; e.size=.48; e.rotation=107; e.x=scene.w*.5; e.y=scene.h*.5;
+            e.diameter=scene.h*.6;
+        }
+        gpu::Work w{};
+        const bool useGPU=gpu::prepare(w,p,1,1,scene.w,scene.h);
+        if (p.shape==Shape::Custom) { w.custom=texture; w.pyramid=driver.pyramid; }
+        w.dst={driver.output,scene.w,scene.h,scene.w*16,0,0};
+        if (gpu::cacheBytes(w)) w.cache=driver.cache;
+        const Output out{pixels.data(),scene.w,scene.h,scene.w*16,Depth::F32,0,0,AlphaMode::Straight};
+        std::array<double,11> ms{};
+        double cold=0;
+        for (int i=-1;i<int(ms.size());++i) {
+            const auto start=std::chrono::steady_clock::now();
+            if (useGPU) check(gpu::render(driver.device,driver.context,nullptr,w)==gpu::Result::Ok,"Benchmark kernel");
+            else check(render(p,{{},custom},out)==Status::Ok,"Benchmark CPU");
+            const std::chrono::duration<double,std::milli> elapsed=std::chrono::steady_clock::now()-start;
+            (i<0 ? cold : ms[i])=elapsed.count();
+        }
+        if (useGPU) driver.call("cuMemcpyDtoH_v2",pixels.data(),driver.output,size_t(scene.w)*scene.h*16);
+        double alpha=0;
+        for (int k=0;k<scene.w*scene.h;++k) alpha+=pixels[k][useGPU ? 3 : 0];
+        alpha/=scene.w*scene.h;
+        check(alpha>0 && alpha<=1,"Empty or invalid result");
+        std::sort(ms.begin(),ms.end());
+        std::cout << scene.name << ',' << (useGPU ? "CUDA" : "CPU") << ',' << cold << ','
+                  << ms[ms.size()/2] << ',' << alpha << std::endl;
+    }
 }
 } // namespace
 
-int main() {
+int main(int argc,char** argv) {
     try {
         Driver driver;
         if (!driver.lib) return 77;
-        exercise(driver);
+        initialize(driver);
+        if (argc==2 && std::string_view(argv[1])=="--bench") benchmark(driver);
+        else { exercise(driver); stress(driver); }
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

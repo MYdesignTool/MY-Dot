@@ -52,9 +52,7 @@ struct Stamp {
     double halfWidth, halfHeight;
     double scaleX, scaleY;
     float pointBlend, pointArea;
-#ifndef __CUDACC_RTC__
-    CustomSampler texture{};
-#endif
+    CustomSampler texture;
 
     Stamp() = default;
     Stamp(const Params& p, const CustomShape& custom, double r, double angle, const Control& ctl)
@@ -62,7 +60,7 @@ struct Stamp {
           scale(math::min(ctl.scaleX,ctl.scaleY)), basis(angle),
           halfWidth(r*custom.aspectX), halfHeight(r*custom.aspectY),
           scaleX(ctl.scaleX), scaleY(ctl.scaleY),
-          pointBlend(unit(float(2-4*r*math::max(scaleX,scaleY)))), pointArea(0) {
+          pointBlend(unit(float(2-4*r*math::max(scaleX,scaleY)))), pointArea(0), texture{} {
         if (pointBlend > 0) {
             double fraction = 1;
             switch (shape) {
@@ -75,9 +73,7 @@ struct Stamp {
             }
             pointArea = float(4*halfWidth*halfHeight*scaleX*scaleY*fraction);
         }
-#ifndef __CUDACC_RTC__
         if (shape == Shape::Custom) texture = custom.sampler(2*r*scale);
-#endif
     }
 
     float coverage(double dx, double dy) const {
@@ -111,10 +107,8 @@ struct Stamp {
         float a = unit(float(0.5-d*scale));
         if (a == 0) return point*pointBlend;
         a *= unit(float(2*halfWidth*scale))*unit(float(2*halfHeight*scale));
-#ifndef __CUDACC_RTC__
         if (shape == Shape::Custom)
             a *= texture(0.5+x/(2*halfWidth),0.5+y/(2*halfHeight));
-#endif
         return lerp(a,point,pointBlend);
     }
 };
