@@ -2,6 +2,9 @@
 if(QA)
     list(APPEND defines /DMYDOT_QA)
 endif()
+if(CUDA)
+    list(APPEND defines /DMYDOT_CUDA)
+endif()
 execute_process(COMMAND "${COMPILER}" /nologo /TC /EP ${defines} "/I${SDK}/Headers" "/I${SDK}/Resources"
                 "${INPUT}" OUTPUT_FILE "${OUTPUT}.rr" COMMAND_ERROR_IS_FATAL ANY)
 # This SDK tool splits even quoted paths at spaces. Keep both arguments relative.

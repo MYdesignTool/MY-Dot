@@ -2,6 +2,12 @@
 (function () {
     var root = $.global.myDotRun;
     var effectName = $.global.myDotName;
+    function engine() {
+        if (effectName !== "MY Dot QA") return;
+        var type = $.global.myDotCuda ? GpuAccelType.CUDA : GpuAccelType.SOFTWARE;
+        app.project.gpuAccelType = type;
+        if (app.project.gpuAccelType !== type) throw Error("Requested rendering engine unavailable");
+    }
     function log(s) {
         var f = new File(root + "steps.tsv");
         f.encoding = "UTF-8";
@@ -58,6 +64,7 @@
     }
     try {
         log("host\t" + app.version + "\t" + app.buildNumber + "\t" + app.isoLanguage);
+        engine();
         app.project.bitsPerChannel = 8;
         comp = sub("MY Dot - grid");
         attach(comp.layers.addSolid([1,1,1], "target", 192, 128, 1));
@@ -297,6 +304,7 @@
         frame("reopened",0.5);
         app.project.close(CloseOptions.DO_NOT_SAVE_CHANGES);
         if (!app.project || app.project.file || app.project.dirty || app.project.numItems) throw Error("Expected clean project");
+        engine();
         comp = app.project.items.addComp("MY Dot - Orbit", 960, 540, 1, 4, 30);
         attach(comp.layers.addSolid([1,1,1], "MY Dot", 960, 540, 1));
         set(101,3); set(102,38); set(105,4); set(202,21); set(203,21); set(206,-23);

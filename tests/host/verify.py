@@ -53,7 +53,23 @@ def verify():
     ids = [101,102,103,104,105,107,108,109,202,203,204,206,301,302,401,402,404,
            503,504,506,507,508,509,510,511,512,601,602,
            701,702,703,704,705,706,707,709,711,712,713,714,715]
-    prefix = json.loads((folder/"launch.json").read_text(encoding="utf-8-sig"))["matchName"] + "-"
+    launch = json.loads((folder/"launch.json").read_text(encoding="utf-8-sig"))
+    prefix = launch["matchName"] + "-"
+    if prefix == "MY Dot QA-":
+        trace = (folder/"render.tsv").read_text().splitlines()
+        controls = [r.split("\t")[2:6] for r in trace if r.startswith("controls\t")]
+        check("six angle dials and random rotation slider start collapsed",
+              controls and controls[0] == ["6","6","1","1"])
+        paths = {p:sum(r.startswith(p+"\t") for r in trace) for p in ("cpu","cuda")}
+        metrics["render_callbacks"] = paths
+        check("native render dispatch and custom shape CPU path",
+              paths["cpu"]>0 and (paths["cuda"]>0)==launch["cudaRequested"])
+        if launch["cudaRequested"]:
+            plans = [list(map(int,r.split("\t")[2:8])) for r in trace if r.startswith("plan\t")]
+            check("custom shapes fall back, analytic shapes reach CUDA at all depths",
+                  any(shape==6 and flags==0 for _,_,flags,_,_,shape in plans)
+                  and all(not flags & 2 for _,_,flags,_,_,shape in plans if shape==6)
+                  and {depth for _,_,flags,depth,_,_ in plans if flags & 2} == {8,16,32})
     ordered = [r for r in rows if r[0] == "param" and r[2].startswith(prefix)]
     properties = {"MY Dot-" + r[2][len(prefix):]:r[3:] for r in ordered}
     layout = [int(r[2][len(prefix):]) for r in ordered]

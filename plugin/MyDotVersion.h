@@ -8,7 +8,11 @@
 #define MYDOT_NAME "MY Dot"
 #endif
 #define MYDOT_CATEGORY "MY"
-#define MYDOT_BUILD 6
-#define MYDOT_VERSION 32774
+#define MYDOT_BUILD 7
+#define MYDOT_VERSION 32775
 #define MYDOT_FLAGS 0x06008040
-#define MYDOT_FLAGS2 0x00001408
+#ifdef MYDOT_CUDA
+#define MYDOT_FLAGS2 0x0a001408
+#else
+#define MYDOT_FLAGS2 0x08001408
+#endif

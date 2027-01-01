@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -801,6 +802,47 @@ void effectorSampling() {
     near(edge.alpha(14, 4), 0);
 }
 
+void concurrentFrames() {
+    Frame<> shared(192,128);
+    for (int y=0; y<shared.h; ++y)
+        for (int x=0; x<shared.w; ++x) {
+            float a = (1 + (x+3*y)%17)/18.f;
+            shared.at(x,y) = {a,a*.75f,a*.5f,a*.2f};
+        }
+    const Inputs in{shared.view(),shared.view(),shared.view(),shared.view()};
+    auto frame = [&](int n) {
+        Params p;
+        p.seed = 123+n;
+        p.shape = Shape(n%6+1);
+        p.spacingX = 9.1;
+        p.spacingY = 15.25;
+        p.gridAngle = n*11.47;
+        p.randomAngle = 92;
+        p.randomSize = .44;
+        p.mask = Mask::Layer;
+        p.sizeMode = SizeMode(n%3+1);
+        auto& e = p.effector;
+        e.enabled = true;
+        e.field = Field(n%5+1);
+        e.x = 92+n;
+        e.y = 62;
+        e.size = 1.42;
+        e.hue = 75;
+        return draw(p,in,192,128,{1,1,nullptr,nullptr,192,128}).pixels;
+    };
+    std::vector<decltype(frame(0))> baseline;
+    for (int n=0;n<18;++n) baseline.push_back(frame(n));
+    std::vector<std::future<void>> workers;
+    for (int i=0;i<8;++i)
+        workers.push_back(std::async(std::launch::async,[&,i] {
+            for (int t=0;t<18;++t) {
+                int n=(t*7+i*3)%18;
+                CHECK(frame(n)==baseline[n]);
+            }
+        }));
+    for (auto& worker:workers) worker.get();
+}
+
 void safety() {
     auto p = oneDot();
     Frame<> out(256, 256);
@@ -845,6 +887,7 @@ int main() {
         {"T10 preview centroids", preview},
         {"T05/T10 subpixel halftone coverage vs grid phase", tinyDots},
         {"T11 empty, invalid, excessive and cancelled requests", safety},
+        {"MFR eight workers, shared inputs and shuffled frames", concurrentFrames},
         {"T12 ARGB 8/16/32 and negative row stride", depths},
         {"T05/T09/T12/T15 straight ARGB, blue edges and white matte", straightAlpha},
         {"T15 effector defaults, bypass and missing map", effectorBypass},

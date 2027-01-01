@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mydot/render.h"
+#include "sampling.h"
 
 #include <algorithm>
 #include <cmath>
@@ -9,11 +10,8 @@
 
 namespace mydot::detail {
 
-struct Pixel { float a, r, g, b; };
 template<class T> struct Argb { T a, r, g, b; };
 constexpr int maxViewPixels = 128'000'000;
-
-inline float unit(float x) { return std::clamp(x, 0.f, 1.f); }
 
 template<class T>
 Status validate(const View<T>& v) {
@@ -80,29 +78,6 @@ inline Pixel pixelAt(const Image& v, int x, int y) {
     const Pixel p = loadPixel(v, x, y);
     if (v.alphaMode == AlphaMode::Straight) return {p.a, p.r*p.a, p.g*p.a, p.b*p.a};
     return p;
-}
-
-inline float lerp(float x, float y, float t) { return x + (y-x)*t; }
-
-inline Pixel lerp(Pixel x, Pixel y, float t) {
-    return {lerp(x.a,y.a,t),lerp(x.r,y.r,t),lerp(x.g,y.g,t),lerp(x.b,y.b,t)};
-}
-
-// Interpolate premultiplied samples before unpremultiplying for luminance.
-inline Pixel sample(const Image& v, double x, double y) {
-    x -= v.originX + 0.5;
-    y -= v.originY + 0.5;
-    if (x <= -1 || y <= -1 || x >= v.width || y >= v.height) return {};
-    const int ix = int(std::floor(x)), iy = int(std::floor(y));
-    const float u = float(x-ix), w = float(y-iy);
-    return lerp(lerp(pixelAt(v,ix,iy), pixelAt(v,ix+1,iy), u),
-                lerp(pixelAt(v,ix,iy+1), pixelAt(v,ix+1,iy+1), u), w);
-}
-
-inline double luminance(Pixel p) {
-    if (p.a <= 0) return 0;
-    const double luma = (0.2126*p.r + 0.7152*p.g + 0.0722*p.b) / p.a;
-    return std::isfinite(luma) ? std::clamp(luma, 0., 1.) : 0.;
 }
 
 template<class T>

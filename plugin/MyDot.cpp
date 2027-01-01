@@ -18,10 +18,17 @@
 #include "AE_Macros.h"
 #include "Param_Utils.h"
 #include <Windows.h>
+#ifdef MYDOT_QA
+#include "RenderTrace.h"
+#endif
 
 #include "MyDotVersion.h"
 #include "OverlayUI.h"
 #include "mydot/render.h"
+#ifdef MYDOT_CUDA
+#include "AE_EffectGPUSuites.h"
+#include "gpu/Device.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -34,6 +41,10 @@ static_assert(MYDOT_VERSION == PF_VERSION(0, 1, 0, PF_Stage_DEVELOP, MYDOT_BUILD
 static_assert(MYDOT_FLAGS == (PF_OutFlag_CUSTOM_UI | PF_OutFlag_DEEP_COLOR_AWARE | PF_OutFlag_SEND_UPDATE_PARAMS_UI |
                              PF_OutFlag_USE_OUTPUT_EXTENT));
 static_assert(MYDOT_FLAGS2 == (PF_OutFlag2_SUPPORTS_SMART_RENDER | PF_OutFlag2_FLOAT_COLOR_AWARE |
+#ifdef MYDOT_CUDA
+                              PF_OutFlag2_SUPPORTS_GPU_RENDER_F32 |
+#endif
+                              PF_OutFlag2_SUPPORTS_THREADED_RENDERING |
                               PF_OutFlag2_PARAM_GROUP_START_COLLAPSED_FLAG));
 static_assert(sizeof(PF_Pixel) == 4 && sizeof(PF_Pixel16) == 8 && sizeof(PF_PixelFloat) == 16);
 
@@ -136,7 +147,7 @@ PF_Err setupParams(PF_InData* in_data, PF_OutData* out) {
     def = {};
     PF_ADD_SLIDER(Label(L"随机种子", "Random Seed"), -1000000, 1000000, 0, 1000, 0, 503);
     PF_ADD_FLOAT_SLIDERX(Label(L"大小", "Size"), 0, 100, 0, 100, 0, fine, percent, 0, 504);
-    PF_ADD_FLOAT_SLIDERX(Label(L"旋转 (°)", "Rotation (deg)"), 0, 3600, 0, 180, 0, fine, 0, 0, 506);
+    PF_ADD_FLOAT_SLIDERX(Label(L"旋转 (°)", "Rotation (deg)"), 0, 3600, 0, 180, 0, fine, 0, collapsed, 506);
     PF_ADD_FLOAT_SLIDERX(Label(L"不透明度", "Opacity"), 0, 100, 0, 100, 0, fine, percent, 0, 507);
     PF_ADD_FLOAT_SLIDERX(Label(L"距离 X", "Distance X"), 0, 30000, 0, 100, 0, fine, 0, 0, 508);
     PF_ADD_FLOAT_SLIDERX(Label(L"距离 Y", "Distance Y"), 0, 30000, 0, 100, 0, fine, 0, 0, 509);
@@ -207,6 +218,15 @@ void setupGlobal(PF_InData* in_data, PF_OutData* out) {
 }
 
 void updateUI(PF_InData* in_data, PF_ParamDef* params[]) {
+#ifdef MYDOT_QA
+    long angles = 0, closed = 0;
+    for (auto i : {S07,G06,R10,E04,E12,E13}) {
+        if (params[i]->param_type == PF_Param_ANGLE) ++angles;
+        if (params[i]->flags & PF_ParamFlag_COLLAPSE_TWIRLY) ++closed;
+    }
+    qa::record("controls",angles,closed,params[R06]->param_type==PF_Param_FLOAT_SLIDER,
+               (params[R06]->flags & PF_ParamFlag_COLLAPSE_TWIRLY)!=0,0,0);
+#endif
     Suite<PF_ParamUtilsSuite3> ui(in_data, kPFParamUtilsSuite, kPFParamUtilsSuiteVersion3);
     const auto enable = [&](Index index, bool active) {
         PF_ParamDef copy = *params[index];
@@ -362,6 +382,8 @@ PF_LRect intersect(PF_LRect a, PF_LRect b) {
     return empty(r) ? PF_LRect{} : r;
 }
 
+// SmartFX owns a snapshot per request. All render paths only read that
+// snapshot and have private scratch memory. No writable sequence_data.
 struct Frame {
     Params params;
     bool source = false;
@@ -369,6 +391,9 @@ struct Frame {
     bool mask = false;
     bool selectedMask = false;
     bool map = false;
+#ifdef MYDOT_CUDA
+    gpu::Work work{};
+#endif
 };
 
 bool needsMap(const Params& p) {
@@ -446,6 +471,24 @@ void preRender(PF_InData* in, PF_PreRenderExtra* extra) {
         frame->selectedMask = frame->mask || (result.ref_width > 0 && result.ref_height > 0);
     }
     out->solid = !p.transparent;
+#ifdef MYDOT_CUDA
+#ifdef MYDOT_QA
+    // Compare CPU and kernel under the same AE export engine to isolate
+    // run-to-run variation when 16/32 bpc is encoded as an 8-bit TIFF.
+    char reference[2]{};
+    const bool forceCPU = GetEnvironmentVariableA("MYDOT_QA_FORCE_CPU",reference,2)==1 &&
+                          reference[0]=='1';
+#else
+    constexpr bool forceCPU = false;
+#endif
+    if (!forceCPU && extra->input->what_gpu==PF_GPU_Framework_CUDA && extra->input->gpu_data &&
+        gpu::prepare(frame->work,p,sx,sy,in->width,in->height))
+        out->flags |= PF_RenderOutputFlag_GPU_RENDER_POSSIBLE;
+#ifdef MYDOT_QA
+    qa::record("plan",extra->input->what_gpu,extra->input->gpu_data!=nullptr,out->flags,
+               extra->input->bitdepth,in->current_time,int(p.shape));
+#endif
+#endif
     out->delete_pre_render_data_func = [](void* data) { delete static_cast<Frame*>(data); };
     out->pre_render_data = frame.release();
 }
@@ -502,6 +545,9 @@ void draw(PF_InData* in, PF_OutData* out, const Worlds& worlds, const Params& pa
 void smartRender(PF_InData* in, PF_OutData* out, PF_SmartRenderExtra* extra) {
     const auto* frame = static_cast<const Frame*>(extra->input->pre_render_data);
     if (!frame) return; // Empty request.
+#ifdef MYDOT_QA
+    qa::RenderTrace trace(in,"cpu");
+#endif
     Worlds worlds(in, kPFWorldSuite, kPFWorldSuiteVersion2);
     // All checked-out worlds are owned by AE until this selector returns.
     auto pixels = [&](Index index) {
@@ -523,6 +569,65 @@ void smartRender(PF_InData* in, PF_OutData* out, PF_SmartRenderExtra* extra) {
     check(extra->cb->checkout_output(in->effect_ref, &dst));
     draw(in, out, worlds, frame->params, inputs, dst, true);
 }
+
+#ifdef MYDOT_CUDA
+using Devices = Suite<PF_GPUDeviceSuite1>;
+void deviceSetup(PF_InData* in, PF_OutData* out, PF_GPUDeviceSetupExtra* extra) {
+    extra->output->gpu_data = nullptr;
+    out->out_flags2 &= ~PF_OutFlag2_SUPPORTS_GPU_RENDER_F32;
+    if (extra->input->what_gpu!=PF_GPU_Framework_CUDA) return;
+    Devices devices(in,kPFGPUDeviceSuite,kPFGPUDeviceSuiteVersion1);
+    PF_GPUDeviceInfo info{};
+    if (devices->GetDeviceInfo(in->effect_ref,extra->input->device_index,&info) ||
+        !info.compatibleB || !info.contextPV) return;
+    extra->output->gpu_data = gpu::create(info.contextPV);
+#ifdef MYDOT_QA
+    qa::record("setup",extra->input->what_gpu,extra->output->gpu_data!=nullptr,0,0,0,0);
+#endif
+    if (extra->output->gpu_data) out->out_flags2 |= PF_OutFlag2_SUPPORTS_GPU_RENDER_F32;
+}
+
+void gpuRender(PF_InData* in, PF_SmartRenderExtra* extra) {
+    const auto& request = *extra->input;
+    const auto* frame = static_cast<const Frame*>(request.pre_render_data);
+    if (!frame) return;
+    if (request.what_gpu!=PF_GPU_Framework_CUDA || !request.gpu_data || !frame->work.scaleX)
+        throw PF_Err(PF_Err_BAD_CALLBACK_PARAM);
+#ifdef MYDOT_QA
+    qa::RenderTrace trace(in,"cuda");
+#endif
+    Devices devices(in,kPFGPUDeviceSuite,kPFGPUDeviceSuiteVersion1);
+    Worlds worlds(in,kPFWorldSuite,kPFWorldSuiteVersion2);
+    PF_GPUDeviceInfo info{};
+    check(devices->GetDeviceInfo(in->effect_ref,request.device_index,&info));
+    const auto surface = [&](PF_EffectWorld* w) -> gpu::Surface {
+        if (!w || w->width<=0 || w->height<=0) return {};
+        PF_PixelFormat format{};
+        check(worlds->PF_GetPixelFormat(w,&format));
+        if (format!=PF_PixelFormat_GPU_BGRA128 || w->rowbytes<16LL*w->width || w->rowbytes%16)
+            throw PF_Err(PF_Err_BAD_CALLBACK_PARAM);
+        void* address = nullptr;
+        check(devices->GetGPUWorldData(in->effect_ref,w,&address));
+        if (!address) throw PF_Err(PF_Err_BAD_CALLBACK_PARAM);
+        return {address,int(w->width),int(w->height),int(w->rowbytes),int(w->origin_x),int(w->origin_y)};
+    };
+    auto pixels = [&](Index i) {
+        PF_EffectWorld* w = nullptr;
+        check(extra->cb->checkout_layer_pixels(in->effect_ref,i,&w));
+        return surface(w);
+    };
+    auto job = frame->work;
+    job.selectedMask = frame->selectedMask;
+    if (frame->source) job.source = pixels(Input);
+    if (frame->mask) job.mask = pixels(M02);
+    if (frame->map) job.map = pixels(E07);
+    PF_EffectWorld* dst = nullptr;
+    check(extra->cb->checkout_output(in->effect_ref,&dst));
+    job.dst = surface(dst);
+    if (job.dst.data && !gpu::render(request.gpu_data,info.contextPV,info.command_queuePV,job))
+        throw PF_Err(PF_Err_INTERNAL_STRUCT_DAMAGED);
+}
+#endif
 
 void classicRender(PF_InData* in, PF_OutData* out, PF_ParamDef** values, PF_EffectWorld* dst) {
     Worlds worlds(in, kPFWorldSuite, kPFWorldSuiteVersion2);
@@ -570,7 +675,7 @@ extern "C" DllExport PF_Err EffectMain(PF_Cmd cmd, PF_InData* in_data, PF_OutDat
     try {
         switch (cmd) {
         case PF_Cmd_ABOUT:
-            sprintf_s(out->return_msg, "MY Dot 0.1.0 (dev %d)\rCPU dot grid and halftone", MYDOT_BUILD);
+            sprintf_s(out->return_msg, "MY Dot 0.1.0 (dev %d)\rDot grid and halftone", MYDOT_BUILD);
             break;
         case PF_Cmd_GLOBAL_SETUP: setupGlobal(in_data, out); break;
         case PF_Cmd_GLOBAL_SETDOWN:
@@ -585,6 +690,13 @@ extern "C" DllExport PF_Err EffectMain(PF_Cmd cmd, PF_InData* in_data, PF_OutDat
         case PF_Cmd_UPDATE_PARAMS_UI: updateUI(in_data, params); break;
         case PF_Cmd_SMART_PRE_RENDER: preRender(in_data, static_cast<PF_PreRenderExtra*>(extra)); break;
         case PF_Cmd_SMART_RENDER: smartRender(in_data, out, static_cast<PF_SmartRenderExtra*>(extra)); break;
+#ifdef MYDOT_CUDA
+        case PF_Cmd_GPU_DEVICE_SETUP: deviceSetup(in_data,out,static_cast<PF_GPUDeviceSetupExtra*>(extra)); break;
+        case PF_Cmd_GPU_DEVICE_SETDOWN:
+            gpu::dispose(static_cast<PF_GPUDeviceSetdownExtra*>(extra)->input->gpu_data);
+            break;
+        case PF_Cmd_SMART_RENDER_GPU: gpuRender(in_data,static_cast<PF_SmartRenderExtra*>(extra)); break;
+#endif
         case PF_Cmd_RENDER: classicRender(in_data, out, params, output); break;
         default: break;
         }

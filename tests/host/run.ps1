@@ -7,6 +7,8 @@ param(
     [switch]$Execute,
     [switch]$Interactive,
     [switch]$QA,
+    [switch]$Acceleration,
+    [switch]$Cuda,
     [switch]$PanelProbe
 )
 
@@ -21,10 +23,13 @@ $matchName = if ($QA) { 'MY Dot QA' } else { 'MY Dot' }
 $fileName = if ($QA) { 'DotQA.aex' } else { 'MY Dot.aex' }
 if ($binaryFile.Name -ne $fileName) { throw "Expected $fileName for this test identity" }
 $hash = (Get-FileHash -LiteralPath $binaryFile.FullName).Hash
+if ($Acceleration -and (!$QA -or $PanelProbe -or $Interactive)) { throw 'Acceleration tests require QA only.' }
+if ($Cuda -and (!$QA -or $PanelProbe -or $Interactive)) { throw 'CUDA tests require QA only.' }
 if ($Interactive -and $PanelProbe) { throw 'Choose either interactive or automated panel verification.' }
 $useViewer = $Interactive -or $PanelProbe
 $fixture = if ($useViewer) { 'interactive.jsx' } else { 'entry.jsx' }
 $verifier = if ($PanelProbe) { 'probe.py' } else { 'verify.py' }
+if ($Acceleration) { $fixture='acceleration.jsx'; $verifier='accelerate.py' }
 $testLink = Join-Path $plugins "MyDotTest-$runId"
 $testPlugin = Join-Path $testLink $fileName
 $before = @(Get-Process -Name AfterFX -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
@@ -47,6 +52,7 @@ $record = [ordered]@{
     ownedPid=$null; cleaned=$false; verified=$false
 }
 if ($useViewer) { $record.interactionFinished = $false }
+if ($QA) { $record.cudaRequested = [bool]$Cuda }
 if ($PanelProbe) { $record.panelProbeVerified = $false }
 $record | ConvertTo-Json -Depth 4
 if (!$Execute) { return }
@@ -84,12 +90,14 @@ $bootstrap = @'
     record("started.txt", app.version);
     $.global.myDotRun = root;
     $.global.myDotName = "__MATCH_NAME__";
+    $.global.myDotCuda = __CUDA__;
     try { $.evalFile(new File(root + "__FIXTURE__")); }
     catch (e) { record("error.txt", e.toString() + " line " + e.line); }
     finally { if (!__INTERACTIVE__) record("finished.txt", app.version); }
 })(__ROOT__);
 '@
 $localEntry = Join-Path $folder 'start.jsx'
+$bootstrap = $bootstrap.Replace('__CUDA__', $Cuda.ToString().ToLowerInvariant())
 $bootstrap = $bootstrap.Replace('__INTERACTIVE__', $useViewer.ToString().ToLowerInvariant()).Replace('__FIXTURE__',$fixture).Replace('__MATCH_NAME__',$matchName)
 [IO.File]::WriteAllText($localEntry, $bootstrap.Replace('__ROOT__',$jsFolder), [Text.Encoding]::ASCII)
 $record.bootstrapHash = (Get-FileHash -LiteralPath $localEntry).Hash
@@ -110,7 +118,9 @@ try {
     $scriptPath = $localEntry.Replace('\','/').Replace("'", "\'")
     $style = if ($Interactive) { 'Normal' } else { 'Hidden' }
     $options = @{}
-    if ($PanelProbe) { $options.Environment = @{ MYDOT_PANEL_LOG = (Join-Path $folder 'panel.jsonl') } }
+    if ($QA -or $PanelProbe) { $options.Environment = @{} }
+    if ($QA) { $options.Environment.MYDOT_RENDER_LOG = Join-Path $folder 'render.tsv' }
+    if ($PanelProbe) { $options.Environment.MYDOT_PANEL_LOG = Join-Path $folder 'panel.jsonl' }
     $proc = Start-Process -FilePath $hostExe.FullName -WorkingDirectory $hostExe.DirectoryName -ArgumentList "-m -s ""$.evalFile(new File('$scriptPath'));""" -PassThru -WindowStyle $style @options
     if ($before -contains $proc.Id -or $proc.StartTime -lt $start.AddSeconds(-1) -or
         $proc.Path -ne $hostExe.FullName) { throw 'Cannot verify ownership of AE process' }
