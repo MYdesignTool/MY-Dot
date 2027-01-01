@@ -53,7 +53,13 @@ def verify():
     ids = [101,102,103,104,105,107,108,109,202,203,204,206,301,302,401,402,404,
            503,504,506,507,508,509,510,511,512,601,602,
            701,702,703,704,705,706,707,709,711,712,713,714,715]
-    properties = {r[2]:r[3:] for r in rows if r[0] == "param"}
+    prefix = json.loads((folder/"launch.json").read_text(encoding="utf-8-sig"))["matchName"] + "-"
+    ordered = [r for r in rows if r[0] == "param" and r[2].startswith(prefix)]
+    properties = {"MY Dot-" + r[2][len(prefix):]:r[3:] for r in ordered}
+    layout = [int(r[2][len(prefix):]) for r in ordered]
+    check("three groups with background in basic settings",
+          layout == [100,*ids[:17],601,602,199,500,*ids[17:26],599,700,*ids[28:],799]
+          and properties["MY Dot-0100"][0] in ("基础设置","Basic Settings"))
     check("41 native properties including bundled layer sources",
           all("MY Dot-%04d" % i in properties for i in ids))
     check("control names", properties["MY Dot-0101"][0] in ("形状", "Shape") and

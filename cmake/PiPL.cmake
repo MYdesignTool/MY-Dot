@@ -1,5 +1,8 @@
 # Keep generated resources in the build tree. Use files, not shell redirects, for binary-safe output.
-execute_process(COMMAND "${COMPILER}" /nologo /TC /EP "/I${SDK}/Headers" "/I${SDK}/Resources"
+if(QA)
+    list(APPEND defines /DMYDOT_QA)
+endif()
+execute_process(COMMAND "${COMPILER}" /nologo /TC /EP ${defines} "/I${SDK}/Headers" "/I${SDK}/Resources"
                 "${INPUT}" OUTPUT_FILE "${OUTPUT}.rr" COMMAND_ERROR_IS_FATAL ANY)
 # This SDK tool splits even quoted paths at spaces. Keep both arguments relative.
 get_filename_component(dir "${OUTPUT}" DIRECTORY)

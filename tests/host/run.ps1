@@ -6,6 +6,7 @@ param(
     [ValidateRange(30,900)][int]$TimeoutSeconds = 180,
     [switch]$Execute,
     [switch]$Interactive,
+    [switch]$QA,
     [switch]$PanelProbe
 )
 
@@ -16,27 +17,30 @@ $folder = Join-Path $root "artifacts\host\$runId"
 $hostExe = Get-Item -LiteralPath (Join-Path $SupportFiles 'AfterFX.exe')
 $plugins = (Resolve-Path -LiteralPath (Join-Path $SupportFiles 'Plug-ins')).Path
 $binaryFile = Get-Item -LiteralPath $Binary
+$matchName = if ($QA) { 'MY Dot QA' } else { 'MY Dot' }
+$fileName = if ($QA) { 'DotQA.aex' } else { 'MY Dot.aex' }
+if ($binaryFile.Name -ne $fileName) { throw "Expected $fileName for this test identity" }
 $hash = (Get-FileHash -LiteralPath $binaryFile.FullName).Hash
 if ($Interactive -and $PanelProbe) { throw 'Choose either interactive or automated panel verification.' }
 $useViewer = $Interactive -or $PanelProbe
 $fixture = if ($useViewer) { 'interactive.jsx' } else { 'entry.jsx' }
 $verifier = if ($PanelProbe) { 'probe.py' } else { 'verify.py' }
 $testLink = Join-Path $plugins "MyDotTest-$runId"
-$testPlugin = Join-Path $testLink 'MY Dot.aex'
+$testPlugin = Join-Path $testLink $fileName
 $before = @(Get-Process -Name AfterFX -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
 $paths = @($plugins, "$env:ProgramFiles\Adobe\Common\Plug-ins\7.0\MediaCore")
 function Get-OtherInstallations {
     foreach ($dir in $paths) {
         if (Test-Path -LiteralPath $dir) {
             Get-ChildItem -LiteralPath $dir -Recurse -File -Filter '*.aex' |
-                Where-Object { $_.Name -match '^MY[ _-]*Dot' -and $_.FullName -ne $testPlugin } |
+                Where-Object { $_.Name -match '^(MY[ _-]*Dot|DotQA)' -and $_.FullName -ne $testPlugin } |
                 Get-FileHash | Select-Object Path, Hash
         }
     }
 }
 $record = [ordered]@{
     runId=$runId; folder=$folder; hostPath=$hostExe.FullName; version=$hostExe.VersionInfo.ProductVersion
-    priorPids=$before; timeoutSeconds=$TimeoutSeconds; matchName='MY Dot'; originalInstalls=@(Get-OtherInstallations)
+    priorPids=$before; timeoutSeconds=$TimeoutSeconds; matchName=$matchName; originalInstalls=@(Get-OtherInstallations)
     binary=$binaryFile.FullName; sha256=$hash; temporaryPath=$testPlugin
     fixture=$fixture; scriptHash=(Get-FileHash -LiteralPath "$PSScriptRoot\$fixture").Hash
     verifier=$verifier; verifierHash=(Get-FileHash -LiteralPath "$PSScriptRoot\$verifier").Hash
@@ -46,7 +50,8 @@ if ($useViewer) { $record.interactionFinished = $false }
 if ($PanelProbe) { $record.panelProbeVerified = $false }
 $record | ConvertTo-Json -Depth 4
 if (!$Execute) { return }
-if ($record.originalInstalls.Count -or (Test-Path -LiteralPath $testLink)) {
+$conflicts = @($record.originalInstalls | Where-Object { !$QA -or [IO.Path]::GetFileName($_.Path) -match '^(DotQA|MY[ _-]*Dot[ _-]*QA)' })
+if ($conflicts.Count -or (Test-Path -LiteralPath $testLink)) {
     throw "Existing MY Dot installation or stage conflict. Use a clean test host."
 }
 if (!$useViewer) {
@@ -56,7 +61,7 @@ if (!$useViewer) {
 New-Item -ItemType Directory -Path $folder | Out-Null
 $package = New-Item -ItemType Directory -Path (Join-Path $folder 'package')
 New-Item -ItemType Directory -Path (Join-Path $folder 'frames') | Out-Null
-$stage = Join-Path $package.FullName 'MY Dot.aex'
+$stage = Join-Path $package.FullName $fileName
 $localFixture = Join-Path $folder $fixture
 $localVerifier = Join-Path $folder $verifier
 Copy-Item -LiteralPath "$PSScriptRoot\$fixture" -Destination $localFixture
@@ -78,13 +83,14 @@ $bootstrap = @'
     app.exitAfterLaunchAndEval = !__INTERACTIVE__;
     record("started.txt", app.version);
     $.global.myDotRun = root;
+    $.global.myDotName = "__MATCH_NAME__";
     try { $.evalFile(new File(root + "__FIXTURE__")); }
     catch (e) { record("error.txt", e.toString() + " line " + e.line); }
     finally { if (!__INTERACTIVE__) record("finished.txt", app.version); }
 })(__ROOT__);
 '@
 $localEntry = Join-Path $folder 'start.jsx'
-$bootstrap = $bootstrap.Replace('__INTERACTIVE__', $useViewer.ToString().ToLowerInvariant()).Replace('__FIXTURE__',$fixture)
+$bootstrap = $bootstrap.Replace('__INTERACTIVE__', $useViewer.ToString().ToLowerInvariant()).Replace('__FIXTURE__',$fixture).Replace('__MATCH_NAME__',$matchName)
 [IO.File]::WriteAllText($localEntry, $bootstrap.Replace('__ROOT__',$jsFolder), [Text.Encoding]::ASCII)
 $record.bootstrapHash = (Get-FileHash -LiteralPath $localEntry).Hash
 Copy-Item -LiteralPath $binaryFile.FullName -Destination $stage
@@ -163,7 +169,9 @@ try {
             [IO.Directory]::Delete($testLink, $false)
         }
         $record.installsAfter = @(Get-OtherInstallations)
-        $record.cleaned = !(Test-Path -LiteralPath $testLink) -and !$record.installsAfter.Count
+        $record.cleaned = !(Test-Path -LiteralPath $testLink) -and
+            ($record.originalInstalls.Count -eq $record.installsAfter.Count) -and
+            !(Compare-Object -ReferenceObject $record.originalInstalls -DifferenceObject $record.installsAfter -Property Path,Hash)
         if (!$record.cleaned) { throw 'Check launch.json for installation changes' }
     } finally { Save-Run }
 }

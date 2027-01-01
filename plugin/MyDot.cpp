@@ -39,11 +39,9 @@ static_assert(sizeof(PF_Pixel) == 4 && sizeof(PF_Pixel16) == 8 && sizeof(PF_Pixe
 
 // AE array positions. Persistent disk IDs below are independent of position.
 enum Index {
-    Input, ShapeGroup, S01, S02, S03, S04, S05, S07, S08, S09, ShapeEnd,
-    GridGroup, G02, G03, G04, G06, GridEnd,
-    HalfGroup, H01, H02, M01, M02, M04, HalfEnd,
+    Input, BasicGroup, S01, S02, S03, S04, S05, S07, S08, S09,
+    G02, G03, G04, G06, H01, H02, M01, M02, M04, B01, B02, BasicEnd,
     RandomGroup, R03, R04, R06, R07, R08, R09, R10, R11, R12, RandomEnd,
-    BackgroundGroup, B01, B02, BackgroundEnd,
     EffectorGroup, E01, E02, E03, E04, E05, E06, E07, E09, E11, E12, E13, E14, E15, EffectorEnd,
     Count
 };
@@ -98,7 +96,7 @@ PF_Err setupParams(PF_InData* in_data, PF_OutData* out) {
     constexpr auto fine = PF_Precision_HUNDREDTHS;
     PF_ParamDef def{};
 
-    PF_ADD_TOPICX(Label(L"点形状与外观", "Shape"), 0, 100);
+    PF_ADD_TOPICX(Label(L"基础设置", "Basic Settings"), 0, 100);
     PF_ADD_POPUPX(Label(L"形状", "Shape"), 6, 1, shapes, watch, 101);
     PF_ADD_FLOAT_SLIDERX_DISABLED(Label(L"圆角半径", "Roundness"), 0, 100, 0, 100, 25, fine, percent, 0, 102);
     def = {};
@@ -108,23 +106,17 @@ PF_Err setupParams(PF_InData* in_data, PF_OutData* out) {
     PF_ADD_COLOR(Label(L"颜色", "Color"), 255, 255, 255, 104);
     PF_ADD_FLOAT_SLIDERX(Label(L"大小", "Size"), 0, 30000, 0, 200, 10, fine, 0, 0, 105);
     def = {};
+    def.flags = collapsed;
     PF_ADD_ANGLE(Label(L"旋转", "Rotation"), 0, 107);
     PF_ADD_POPUPX(Label(L"旋转类型", "Rotation Type"), 3, 1, rotations, 0, 108);
     PF_ADD_FLOAT_SLIDERX(Label(L"不透明度", "Opacity"), 0, 100, 0, 100, 100, fine, percent, 0, 109);
-    def = {};
-    PF_END_TOPIC(199);
-
-    PF_ADD_TOPICX(Label(L"点阵布局", "Grid"), 0, 200);
     PF_ADD_FLOAT_SLIDERX(Label(L"距离 X", "Distance X"), 0.1f, 30000, 0.1f, 200, 20, fine, 0, 0, 202);
     PF_ADD_FLOAT_SLIDERX(Label(L"距离 Y", "Distance Y"), 0.1f, 30000, 0.1f, 200, 20, fine, 0, 0, 203);
     def = {};
     PF_ADD_POINT(Label(L"中心位置", "Center"), 50, 50, FALSE, 204);
     def = {};
+    def.flags = collapsed;
     PF_ADD_ANGLE(Label(L"全局旋转", "Global Rotation"), 0, 206);
-    def = {};
-    PF_END_TOPIC(299);
-
-    PF_ADD_TOPICX(Label(L"半调与遮罩", "Halftone and Mask"), 0, 300);
     PF_ADD_POPUPX(Label(L"点大小模式", "Dot Size Mode"), 3, 1, modes, watch, 301);
     PF_ADD_CHECKBOXX(Label(L"反转采样", "Invert Sampling"), FALSE, 0, 302);
     PF_ADD_POPUPX(Label(L"遮罩", "Mask"), 3, 1, masks, watch, 401);
@@ -133,8 +125,12 @@ PF_Err setupParams(PF_InData* in_data, PF_OutData* out) {
     // AE supplies the native source selector (M03) as part of this layer control.
     PF_ADD_LAYER(Label(L"遮罩图层", "Mask Layer"), PF_LayerDefault_NONE, 402);
     PF_ADD_CHECKBOXX(Label(L"反转遮罩", "Invert Mask"), FALSE, 0, 404);
+    PF_ADD_CHECKBOXX(Label(L"透明背景", "Transparent Background"), TRUE, watch, 601);
     def = {};
-    PF_END_TOPIC(399);
+    def.ui_flags = PF_PUI_DISABLED;
+    PF_ADD_COLOR(Label(L"背景颜色", "Background Color"), 0, 0, 0, 602);
+    def = {};
+    PF_END_TOPIC(199);
 
     PF_ADD_TOPICX(Label(L"随机化", "Randomization"), collapsed, 500);
     def = {};
@@ -145,19 +141,12 @@ PF_Err setupParams(PF_InData* in_data, PF_OutData* out) {
     PF_ADD_FLOAT_SLIDERX(Label(L"距离 X", "Distance X"), 0, 30000, 0, 100, 0, fine, 0, 0, 508);
     PF_ADD_FLOAT_SLIDERX(Label(L"距离 Y", "Distance Y"), 0, 30000, 0, 100, 0, fine, 0, 0, 509);
     def = {};
+    def.flags = collapsed;
     PF_ADD_ANGLE(Label(L"H 色相", "H Hue"), 0, 510);
     PF_ADD_FLOAT_SLIDERX(Label(L"S 饱和度", "S Saturation"), 0, 100, 0, 100, 0, fine, percent, 0, 511);
     PF_ADD_FLOAT_SLIDERX(Label(L"V 明度", "V Value"), 0, 100, 0, 100, 0, fine, percent, 0, 512);
     def = {};
     PF_END_TOPIC(599);
-
-    PF_ADD_TOPICX(Label(L"背景与输出", "Background"), collapsed, 600);
-    PF_ADD_CHECKBOXX(Label(L"透明背景", "Transparent Background"), TRUE, watch, 601);
-    def = {};
-    def.ui_flags = PF_PUI_DISABLED;
-    PF_ADD_COLOR(Label(L"背景颜色", "Background Color"), 0, 0, 0, 602);
-    def = {};
-    PF_END_TOPIC(699);
 
     PF_ADD_TOPICX(Label(L"效果器", "Effector"), collapsed, 700);
     PF_ADD_CHECKBOXX(Label(L"启用效果器", "Enable Effector"), FALSE, watch, 701);
@@ -167,6 +156,7 @@ PF_Err setupParams(PF_InData* in_data, PF_OutData* out) {
     PF_ADD_FLOAT_SLIDERX_DISABLED(Label(L"大小 (作用直径)", "Field Diameter"), 0, 60000, 0, 2000, 200, fine, 0, 0, 703);
     def = {};
     def.ui_flags = PF_PUI_DISABLED;
+    def.flags = collapsed;
     PF_ADD_ANGLE(Label(L"角度", "Field Angle"), 0, 704);
     PF_ADD_FLOAT_SLIDERX_DISABLED(Label(L"衰减", "Falloff"), 0, 100, 0, 100, 100, fine, percent, 0, 705);
     def = {};
@@ -181,9 +171,11 @@ PF_Err setupParams(PF_InData* in_data, PF_OutData* out) {
     PF_ADD_FLOAT_SLIDERX_DISABLED(Label(L"不透明度", "Opacity"), -100, 100, -100, 100, 0, fine, percent, 0, 711);
     def = {};
     def.ui_flags = PF_PUI_DISABLED;
+    def.flags = collapsed;
     PF_ADD_ANGLE(Label(L"旋转", "Rotation"), 0, 712);
     def = {};
     def.ui_flags = PF_PUI_DISABLED;
+    def.flags = collapsed;
     PF_ADD_ANGLE(Label(L"H 色相", "H Hue"), 0, 713);
     PF_ADD_FLOAT_SLIDERX_DISABLED(Label(L"S 饱和度", "S Saturation"), -100, 100, -100, 100, 0, fine, percent, 0, 714);
     PF_ADD_FLOAT_SLIDERX_DISABLED(Label(L"V 明度", "V Value"), -100, 100, -100, 100, 0, fine, percent, 0, 715);

@@ -1,6 +1,7 @@
 // Run only through run.ps1 in a fresh -m process. All fixtures are generated in this project.
 (function () {
     var root = $.global.myDotRun;
+    var effectName = $.global.myDotName;
     function log(s) {
         var f = new File(root + "steps.tsv");
         f.encoding = "UTF-8";
@@ -15,7 +16,7 @@
     app.beginSuppressDialogs();
     var comp, fx, layer;
     function prop(id) {
-        var key = "MY Dot-" + ("0000" + id).slice(-4);
+        var key = effectName + "-" + ("0000" + id).slice(-4);
         var p = fx.property(key);
         if (!p || p.matchName !== key) throw Error("Missing " + key);
         return p;
@@ -47,8 +48,8 @@
     }
     function attach(l) {
         layer = l;
-        fx = l.property("ADBE Effect Parade").addProperty("MY Dot");
-        if (!fx || fx.matchName !== "MY Dot") throw Error("MY Dot not loaded");
+        fx = l.property("ADBE Effect Parade").addProperty(effectName);
+        if (!fx || fx.matchName !== effectName) throw Error("MY Dot not loaded");
     }
     function keyValues(step) {
         var size = prop(105);
@@ -154,7 +155,7 @@
         keyValues("keys");
         frame("middle",0.5);
         var copy = layer.duplicate();
-        fx = copy.property("ADBE Effect Parade").property("MY Dot");
+        fx = copy.property("ADBE Effect Parade").property(effectName);
         keyValues("copy");
         layer.enabled = false;
         frame("copied",0.5);
@@ -291,7 +292,7 @@
             if (app.project.item(j).name === "MY Dot - effector")
                 app.project.item(j).saveFrameToPng(0.5,new File(root+"frames/reopenField.png"));
         }
-        fx = comp.layer("target").property("ADBE Effect Parade").property("MY Dot");
+        fx = comp.layer("target").property("ADBE Effect Parade").property(effectName);
         keyValues("reopened");
         frame("reopened",0.5);
         app.project.close(CloseOptions.DO_NOT_SAVE_CHANGES);

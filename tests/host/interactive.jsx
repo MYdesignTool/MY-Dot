@@ -31,7 +31,7 @@
         } catch (e) { return false; }
     }
     function prop(n) {
-        var name = "MY Dot-" + ("0000" + n).slice(-4);
+        var name = $.global.myDotName + "-" + ("0000" + n).slice(-4);
         var p = effect.property(name);
         if (!p || p.matchName !== name) throw Error("Missing " + name);
         return p;
@@ -200,8 +200,8 @@
         map = comp.layers.add(pattern);
         map.enabled = false;
         layer = comp.layers.addSolid([0.05,0.07,0.12],"MY Dot test",640,360,1);
-        effect = layer.property("ADBE Effect Parade").addProperty("MY Dot");
-        if (!effect || effect.matchName !== "MY Dot") throw Error("MY Dot missing");
+        effect = layer.property("ADBE Effect Parade").addProperty($.global.myDotName);
+        if (!effect || effect.matchName !== $.global.myDotName) throw Error("MY Dot missing");
         set(104,[0.23,0.51,0.83,1]); set(105,4); set(202,20); set(203,20);
         set(601,0); set(602,[0.03,0.065,0.12,1]);
         set(701,1); set(703,160); set(704,0); set(706,1); set(707,map.index); set(706,2);

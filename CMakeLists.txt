@@ -38,10 +38,11 @@ if(AE_SDK_ROOT)
     if(NOT EXISTS "${AE_SDK_ROOT}/Headers/AE_Effect.h" OR NOT EXISTS "${pipl_tool}")
         message(FATAL_ERROR "Set AE_SDK_ROOT to the SDK folder containing Headers and Resources")
     endif()
-    set(pipl "${CMAKE_CURRENT_BINARY_DIR}/MyDot.rc")
+    option(MYDOT_QA "Use an isolated test identity, never distribute this build" OFF)
+    set(pipl "${CMAKE_CURRENT_BINARY_DIR}/MyDot-${MYDOT_QA}.rc")
     add_custom_command(OUTPUT "${pipl}"
         COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${CMAKE_CXX_COMPILER}"
-            "-DSDK=${AE_SDK_ROOT}" "-DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/plugin/MyDot.r"
+            "-DSDK=${AE_SDK_ROOT}" "-DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/plugin/MyDot.r" "-DQA=${MYDOT_QA}"
             "-DOUTPUT=${pipl}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/PiPL.cmake"
         DEPENDS plugin/MyDot.r plugin/MyDotVersion.h cmake/PiPL.cmake "${pipl_tool}"
                 "${AE_SDK_ROOT}/Resources/AE_General.r" "${AE_SDK_ROOT}/Headers/AE_EffectVers.h"
@@ -56,4 +57,8 @@ if(AE_SDK_ROOT)
         target_include_directories(MyDot PRIVATE tests/host)
     endif()
     set_target_properties(MyDot PROPERTIES OUTPUT_NAME "MY Dot" PREFIX "" SUFFIX ".aex")
+    if(MYDOT_QA)
+        target_compile_definitions(MyDot PRIVATE MYDOT_QA)
+        set_target_properties(MyDot PROPERTIES OUTPUT_NAME "DotQA")
+    endif()
 endif()

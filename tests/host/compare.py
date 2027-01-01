@@ -8,7 +8,8 @@ from PIL import Image, ImageChops
 
 def identity(run):
     meta = json.loads((run / "launch.json").read_text(encoding="utf-8-sig"))
-    digest = sha256((run / "package" / "MY Dot.aex").read_bytes()).hexdigest().upper()
+    filename = "DotQA.aex" if meta["matchName"] == "MY Dot QA" else "MY Dot.aex"
+    digest = sha256((run / "package" / filename).read_bytes()).hexdigest().upper()
     if (not meta["verified"] or not meta["cleaned"] or meta["exitCode"] != 0 or
             meta["runId"] != run.name or meta["sha256"] != digest):
         raise ValueError(f"Unverified run or AEX mismatch in {run}")
@@ -17,7 +18,9 @@ def identity(run):
 
 def compare(before, after):
     report = dict(baseline=identity(before), current=identity(after))
-    for key in ("hostPath","version","matchName"):
+    if {report[k]["matchName"] for k in ("baseline","current")} - {"MY Dot", "MY Dot QA"}:
+        raise ValueError("Unknown build identity")
+    for key in ("hostPath","version"):
         if report["baseline"][key] != report["current"][key]:
             raise ValueError(f"{key} mismatch")
     frames = {}
