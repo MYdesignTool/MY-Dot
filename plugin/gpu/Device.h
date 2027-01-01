@@ -8,6 +8,9 @@ std::size_t scratchBytes(const Surface& custom);
 std::size_t cacheBytes(Work& work);
 void* create(void* context);
 void dispose(void* device);
+#ifdef MYDOT_QA
+bool waitForInputs(const void* device, void* context, void* stream);
+#endif
 enum class Result { Ok, Cancelled, Failed };
 using Cancel = bool (*)(void*);
 Result render(const void* device, void* context, void* stream, Work work,

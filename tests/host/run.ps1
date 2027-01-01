@@ -9,6 +9,8 @@ param(
     [switch]$QA,
     [switch]$Acceleration,
     [switch]$Performance,
+    [switch]$Composite,
+    [switch]$Profile4K,
     [switch]$Cuda,
     [switch]$PanelProbe
 )
@@ -26,13 +28,16 @@ if ($binaryFile.Name -ne $fileName) { throw "Expected $fileName for this test id
 $hash = (Get-FileHash -LiteralPath $binaryFile.FullName).Hash
 if ($Acceleration -and (!$QA -or $PanelProbe -or $Interactive)) { throw 'Acceleration tests require QA only.' }
 if ($Cuda -and (!$QA -or $PanelProbe -or $Interactive)) { throw 'CUDA tests require QA only.' }
+if ($Profile4K) { $Performance=$true }
 if ($Performance -and (!$Cuda -or $Acceleration)) { throw 'Performance tests require -QA -Cuda without -Acceleration.' }
 if ($Interactive -and $PanelProbe) { throw 'Choose either interactive or automated panel verification.' }
+if ($Composite -and (!$QA -or $Performance -or $Interactive -or $PanelProbe -or $Acceleration)) { throw 'Composite tests require QA only.' }
 $useViewer = $Interactive -or $PanelProbe
 $fixture = if ($useViewer) { 'interactive.jsx' } else { 'entry.jsx' }
 $verifier = if ($PanelProbe) { 'probe.py' } else { 'verify.py' }
 if ($Acceleration) { $fixture='acceleration.jsx'; $verifier='accelerate.py' }
 if ($Performance) { $fixture='performance.jsx'; $verifier='performance.py' }
+if ($Composite) { $fixture='composite.jsx'; $verifier='composite.py' }
 $testLink = Join-Path $plugins "MyDotTest-$runId"
 $testPlugin = Join-Path $testLink $fileName
 $before = @(Get-Process -Name AfterFX -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
@@ -56,6 +61,7 @@ $record = [ordered]@{
 }
 if ($useViewer) { $record.interactionFinished = $false }
 if ($QA) { $record.cudaRequested = [bool]$Cuda }
+if ($Profile4K) { $record.profile4k = $true }
 if ($PanelProbe) { $record.panelProbeVerified = $false }
 $record | ConvertTo-Json -Depth 4
 if (!$Execute) { return }
@@ -75,6 +81,10 @@ $localFixture = Join-Path $folder $fixture
 $localVerifier = Join-Path $folder $verifier
 Copy-Item -LiteralPath "$PSScriptRoot\$fixture" -Destination $localFixture
 Copy-Item -LiteralPath "$PSScriptRoot\$verifier" -Destination $localVerifier
+if ($Composite) {
+    & $Python $localVerifier $folder --prepare
+    if ($LASTEXITCODE) { throw 'Cannot generate RGBA fixtures' }
+}
 function Assert-RunScripts {
     if ((Get-FileHash -LiteralPath $localFixture).Hash -ne $record.scriptHash -or
         (Get-FileHash -LiteralPath $localVerifier).Hash -ne $record.verifierHash -or
@@ -94,12 +104,14 @@ $bootstrap = @'
     $.global.myDotRun = root;
     $.global.myDotName = "__MATCH_NAME__";
     $.global.myDotCuda = __CUDA__;
+    $.global.myDotProfile = __PROFILE__;
     try { $.evalFile(new File(root + "__FIXTURE__")); }
     catch (e) { record("error.txt", e.toString() + " line " + e.line); }
     finally { if (!__INTERACTIVE__) record("finished.txt", app.version); }
 })(__ROOT__);
 '@
 $localEntry = Join-Path $folder 'start.jsx'
+$bootstrap = $bootstrap.Replace('__PROFILE__', $Profile4K.ToString().ToLowerInvariant())
 $bootstrap = $bootstrap.Replace('__CUDA__', $Cuda.ToString().ToLowerInvariant())
 $bootstrap = $bootstrap.Replace('__INTERACTIVE__', $useViewer.ToString().ToLowerInvariant()).Replace('__FIXTURE__',$fixture).Replace('__MATCH_NAME__',$matchName)
 [IO.File]::WriteAllText($localEntry, $bootstrap.Replace('__ROOT__',$jsFolder), [Text.Encoding]::ASCII)
@@ -123,6 +135,7 @@ try {
     $options = @{}
     if ($QA -or $PanelProbe) { $options.Environment = @{} }
     if ($QA) { $options.Environment.MYDOT_RENDER_LOG = Join-Path $folder 'render.tsv' }
+    if ($Profile4K) { $options.Environment.MYDOT_PROFILE_GPU = '1' }
     if ($PanelProbe) { $options.Environment.MYDOT_PANEL_LOG = Join-Path $folder 'panel.jsonl' }
     $proc = Start-Process -FilePath $hostExe.FullName -WorkingDirectory $hostExe.DirectoryName -ArgumentList "-m -s ""$.evalFile(new File('$scriptPath'));""" -PassThru -WindowStyle $style @options
     # The image path may not be available immediately after CreateProcess.

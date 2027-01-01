@@ -31,7 +31,8 @@ with os.add_dll_directory(str(dll.resolve().parent)):
     flags = [b"--std=c++17",b"--gpu-architecture=compute_75",b"--fmad=false",
              b"--device-as-default-execution-space"]
     headers = [root/"include/mydot/params.h",src.parent/"Work.h",src.parent/"Pyramid.cuh",
-               *(root/"src"/name for name in ("sampling.h","stamp.h","dot.h","alpha_math.h"))]
+               *(root/"src"/name for name in ("sampling.h","stamp.h","dot.h","alpha_math.h",
+                                           "composite8.h","alpha8_rounding.h"))]
     names = [b"mydot/params.h"]+[f.name.encode() for f in headers[1:]]
     check(nv.nvrtcCreateProgram(c.byref(program),src.read_bytes(),src.name.encode(),
                                 len(names),strings([f.read_bytes() for f in headers]),strings(names)))

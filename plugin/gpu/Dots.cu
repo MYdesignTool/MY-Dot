@@ -1,6 +1,7 @@
 #include "Work.h"
 namespace mydot { using Image = gpu::Surface; }
 #include "sampling.h"
+#include "composite8.h"
 
 namespace mydot {
 struct Control {
@@ -51,7 +52,29 @@ inline float maskAt(const Work& job, int x, int y) {
 
 inline void finish(const Work& job,int x,int y,Pixel d) {
     const int ox=job.dst.originX+x, oy=job.dst.originY+y;
-    d=composite(d,d.a>0 ? maskAt(job,ox,oy) : 1,job.p,job.source,ox,oy);
+    const float mask=d.a>0 ? maskAt(job,ox,oy) : 1;
+    if (job.dst.bitDepth==8 && job.p.onOriginal && job.source.data) {
+        const auto& src=job.source;
+        const int sx=ox-src.originX, sy=oy-src.originY;
+        Pixel base{};
+        if (sx>=0 && sx<src.width && sy>=0 && sy<src.height) {
+            const float4 c=bgra(src,sx,sy);
+            if (c.w>0) base={c.w,c.z,c.y,c.x};
+        }
+        // Match AE's four adjacent pixels, including partial right edges.
+        // Every block width is a multiple of four. The ballot excludes the
+        // clipped lanes which returned before finish().
+        const int lane=(threadIdx.y*blockDim.x+threadIdx.x)&28;
+        const int count=min(4,job.dst.width-(x&~3));
+        const unsigned group=((1u<<count)-1u)<<lane;
+        const int alpha=code8(d.a*mask);
+        const bool clear=__all_sync(group,alpha==0);
+        const bool opaque=__all_sync(group,alpha==255);
+        const auto b=overOriginal8(d,mask,base,clear||opaque);
+        bgra(job.dst,x,y)=make_float4(b.b/255.f,b.g/255.f,b.r/255.f,b.a/255.f);
+        return;
+    }
+    d=composite(d,mask,job.p,job.source,ox,oy);
     float4 out=d.a>0 ? make_float4(d.b/d.a,d.g/d.a,d.r/d.a,d.a) : make_float4(0,0,0,0);
     if (job.dst.bitDepth==8) {
         // Match the CPU packer at half-code ties before AE converts the

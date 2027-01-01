@@ -13,8 +13,13 @@
         return f.exists ? f.length : 0;
     }
     function scene(label,w,h,shape,pitch,size) {
-        var c=app.project.items.addComp(label,w,h,1,1,24);
-        var l=c.layers.addSolid([.72,.26,.14],"target",w,h,1);
+        var count=$.global.myDotProfile ? 32 : 8;
+        var c=app.project.items.addComp(label,w,h,1,2,24);
+        // The ordinary workloads use only source alpha. Vary the unused RGB
+        // so even frame zero needs a fresh callback on repeated runs.
+        var tag=parseInt(root.slice(-5,-1),16);
+        var base=$.global.myDotProfile ? [.72,.26,.14] : [.72,(tag%256)/255,Math.floor(tag/256)/255];
+        var l=c.layers.addSolid(base,"target",w,h,1);
         var fx=l.property("ADBE Effect Parade").addProperty(name);
         function p(n) { return fx.property(name+"-"+("0000"+n).slice(-4)); }
         function set(n,x) { p(n).setValue(x); }
@@ -37,8 +42,13 @@
             set(508,pitch*.14); set(509,pitch*.14);
             set(701,1); set(703,h*.6); set(709,48); set(712,107);
         }
-        for (var i=0;i<8;++i) p(204).setValueAtTime(i/24,[w/2+.123+i*.173,h/2+.047+i*.081]);
-        for (var k=0;k<8;++k) {
+        // Vary the seed so the disk cache cannot serve an earlier run.
+        // No randomness is enabled for these three profile scenes.
+        if ($.global.myDotProfile) set(503,parseInt(root.slice(-6,-1),16)%1000000);
+        if (label==="unmasked4k") set(401,2);
+        if (label==="original4k") set(601,2);
+        for (var i=0;i<count;++i) p(204).setValueAtTime(i/24,[w/2+.123+i*.173,h/2+.047+i*.081]);
+        for (var k=0;k<count;++k) {
             var path=root+"frames/"+label+"-"+k+".png";
             var before=offset(),start=new Date().getTime();
             c.saveFrameToPng(k/24,new File(path));
@@ -54,6 +64,13 @@
         app.project.gpuAccelType=GpuAccelType.CUDA;
         if (app.project.gpuAccelType!==GpuAccelType.CUDA) throw Error("CUDA unavailable");
         app.setMultiFrameRenderingConfig(false,100);
+        if ($.global.myDotProfile) {
+            scene("dense4k",3840,2160,1,6,3);
+            scene("unmasked4k",3840,2160,1,6,3);
+            scene("original4k",3840,2160,1,6,3);
+            log(["complete"]);
+            return;
+        }
         scene("circle",1920,1080,1,20,10);
         scene("star",1920,1080,5,12,10);
         scene("dense4k",3840,2160,1,6,3);

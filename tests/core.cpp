@@ -528,8 +528,14 @@ void straightDepth(double unity, T half) {
         const double a = dot+(1-dot)*grey, c=(1-dot)*grey*grey;
         check(x,{a,c/a,c/a,(c+dot)/a});
     };
-    blueOverGrey(32,.5);
-    blueOverGrey(44,.5*edge);
+    if constexpr (format<T> == Depth::U8) {
+        // Straight bytes from AE 23.5's signed 8-bit layer blend.
+        CHECK((out.at(32,32)==std::array<T,4>{192,44,44,213}));
+        CHECK((out.at(44,32)==std::array<T,4>{163,74,74,182}));
+    } else {
+        blueOverGrey(32,.5);
+        blueOverGrey(44,.5*edge);
+    }
     blueOverGrey(48,0);
 
     // The same map contributes luminance times alpha, about 0.25.

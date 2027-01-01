@@ -68,6 +68,17 @@ void* create(void* context) {
 
 void dispose(void* device) { delete static_cast<Device*>(device); }
 
+#ifdef MYDOT_QA
+// Only diagnostic runs drain prior host work before timing this frame.
+bool waitForInputs(const void* device, void* context, void* stream) {
+    const auto* d=static_cast<const Device*>(device);
+    if (!d || d->context!=context || d->push(context)) return false;
+    const int error=d->sync(stream);
+    void* previous=nullptr;
+    return !d->pop(&previous) && !error;
+}
+#endif
+
 bool prepare(Work& w, const Params& p, double sx, double sy, int width, int height) {
     w={};
     if (!validParams(p,{sx,sy}) || width<=0 || height<=0 ||

@@ -40,11 +40,22 @@ for row in rows:
         if path in ("cpu","cuda"):
             events.append((path,tid,t/scale,w,h,start,stop,freq))
     paths = {p:sum(e[0]==p for e in events) for p in ("cpu","cuda")}
-    simultaneous = max((len({other[2] for other in events if other[5]<=e[5]<other[6]})
-                         for e in events), default=0)
+    def overlap(samples):
+        return max((len({other[2] for other in samples if other[5]<=e[5]<other[6]})
+                    for e in samples), default=0)
+    simultaneous = overlap(events)
     report["queue"][name] = dict(depth=depth,count=count,mfr=mfr,paths=paths,wall_ms=wall,
                                   threads=len({e[1] for e in events}), concurrent_frames=simultaneous,
                                   callback_ms=sum((e[6]-e[5])*1000/e[7] for e in events))
+    if name in ("serial","parallel","device"):
+        original = [e for e in events if e[2]<1.]
+        dense = [e for e in events if e[2]>=1.]
+        report["queue"][name].update(first24=overlap(original),dense12=overlap(dense))
+        check(count==36 and {round(e[2]*24) for e in events}==set(range(36)),
+              name+" original and dense frame coverage")
+        if name=="device":
+            check(overlap(original)>=2,"distinct original CUDA frames overlap")
+            check(overlap(dense)>=2,"distinct dense CUDA frames overlap")
     print(name, report["queue"][name])
     files[name] = sorted((root/"frames").glob(name+"-*.tif"))
     check(done and len(files[name])==count and paths["cuda" if gpu else "cpu"]>=count

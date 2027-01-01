@@ -13,6 +13,9 @@
     }
     if (name !== "MY Dot QA" || !app.project || app.project.file || app.project.dirty ||
         app.project.numItems || app.project.renderQueue.numItems) throw Error("Expected blank QA host");
+    // Preserve the 24-frame reference and add work long enough to observe
+    // scheduling even when the opaque-input fast path takes under 1 ms.
+    var referenceFrames=24, stressFrames=12;
     function scene(label, depth, count, variant) {
         var w = count > 10 ? 960 : 480, h = count > 10 ? 540 : 270;
         var comp = app.project.items.addComp(label,w,h,1,count/24,24);
@@ -21,14 +24,18 @@
         var red=label==="serial" ? .25 : (label==="parallel" ? .5 : .75);
         // Exact 8-bit source values outside the mask avoid measuring TIFF
         // dithering across the entire untouched background on 16/32-bpc runs.
-        var layer = comp.layers.addSolid(variant ? [.4,.6,.2] : [red,.66,.22], "target-"+label,w,h,1);
+        // Preserve the sampled alpha while forcing fresh input pixels on
+        // each run. A reused disk frame would have no matching callback.
+        var tag=parseInt(root.slice(-5,-1),16);
+        var layer = comp.layers.addSolid(variant ? [.4,.6,.2] : [red,(tag%256)/255,Math.floor(tag/256)/255],
+                                         "target-"+label,w,h,1);
         var fx = layer.property("ADBE Effect Parade").addProperty(name);
         if (!fx || fx.matchName !== name) throw Error("Missing QA effect");
         function p(n) { return fx.property(name+"-"+("0000"+n).slice(-4)); }
         function set(n,v) { p(n).setValue(v); }
         function keys(n,first,last) {
             p(n).setValueAtTime(0,first);
-            p(n).setValueAtTime((count-1)/24,last);
+            p(n).setValueAtTime(((variant ? count : referenceFrames)-1)/24,last);
         }
         set(104,[.17,.73,.95,1]); set(105,10); set(202,12); set(203,14);
         set(107,23); set(109,72); set(206,17.5); set(503,92);
@@ -38,6 +45,16 @@
         set(709,48); set(711,19); set(712,107); set(713,-112); set(714,-15); set(715,17);
         keys(702,[90.5,100.25],[w-90.5,h-70.125]);
         set(101,5); set(706,3);
+        if (!variant) {
+            function denser(n,initial,first,last) {
+                p(n).setValueAtTime((referenceFrames-1)/24,initial);
+                p(n).setValueAtTime(referenceFrames/24,first);
+                p(n).setValueAtTime((count-1)/24,last);
+            }
+            denser(202,12,2.5,1.625);
+            denser(203,14,2.75,1.875);
+            denser(105,10,3,2.5);
+        }
         if (variant) {
             var source=app.project.items.addComp("map-"+label,w,h,1,count/24,24);
             source.layers.addSolid([1,.4,.1],"map",200,152,1)
@@ -166,10 +183,11 @@
     app.beginSuppressDialogs();
     try {
         log("host\t"+app.version+"\t"+app.buildNumber);
-        render("serial",8,24,false,false,false);
-        render("parallel",8,24,false,true,false);
+        var sequence=referenceFrames+stressFrames;
+        render("serial",8,sequence,false,false,false);
+        render("parallel",8,sequence,false,true,false);
         if ($.global.myDotCuda) {
-            render("device",8,24,true,true,false);
+            render("device",8,sequence,true,true,false);
             var depths=[8,16,32];
             for (var j=0;j<depths.length;++j) {
                 render("software"+depths[j],depths[j],10,false,false,true);

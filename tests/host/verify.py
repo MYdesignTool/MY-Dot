@@ -74,9 +74,9 @@ def verify():
     ordered = [r for r in rows if r[0] == "param" and r[2].startswith(prefix)]
     properties = {"MY Dot-" + r[2][len(prefix):]:r[3:] for r in ordered}
     layout = [int(r[2][len(prefix):]) for r in ordered]
-    check("three groups with background in basic settings",
-          layout == [100,*ids[:17],601,199,500,*ids[17:26],599,700,*ids[27:],799]
-          and properties["MY Dot-0100"][0] in ("基础设置","Basic Settings"))
+    check("root controls followed by Randomization and Effector",
+          layout == [*ids[:17],601,500,*ids[17:26],599,700,*ids[27:],799])
+    check("random rotation name has no suffix", properties["MY Dot-0506"][0] in ("旋转","Rotation"))
     check("40 native properties including bundled layer sources",
           all("MY Dot-%04d" % i in properties for i in ids))
     check("control names", properties["MY Dot-0101"][0] in ("形状", "Shape") and
@@ -121,14 +121,9 @@ def verify():
         native=frame("nativePartial"+depth).getpixel((32,64))
         metrics.setdefault("source_over",{})[depth] = dict(
             result=actual,native=native,delta=[c-v for c,v in zip(actual,native)])
-        # At 8 bpc AE's native two-layer blend adds two red codes (66).
-        # Retain that discrepancy above. Use the higher precision 16 bpc
-        # composite and the exact 8-bit premultiplied result as independent
-        # controls. Both 8 and 16 bpc are exported without viewer exposure.
-        reference=frame("nativePartial16").getpixel((32,64)) if depth=="8" else native
-        check(depth+" bpc blue over translucent red vs 16/32 bpc native stack",
-              all(abs(c-v)<=1 for c,v in zip(actual,reference)) and actual[2]>actual[0]>0)
-    check("8 bpc premultiplied output",frame("overInput8").getpixel((32,64))==(64,0,128,192))
+        check(depth+" bpc blue over translucent red vs same-depth native stack",
+              actual==native and actual[2]>actual[0]>0)
+    check("8 bpc native premultiplied output",frame("overInput8").getpixel((32,64))==(66,0,128,192))
     check("rotation modes", all(not same("rotation"+i,"rotation"+j) for i,j in ("12","13","23")))
     check("seed and time", same("seed77","seed77again") and not same("seed77","seed78"))
     check("luminance diameter", abs(area("luma")/area("shape1") - .25**2) < .005 and

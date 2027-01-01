@@ -174,6 +174,62 @@ void exercise(Driver& driver) {
               << " periodic, peak absolute error " << peak << '\n';
 }
 
+void straight8(Driver& driver) {
+    using BytePixel=std::array<unsigned char,4>;
+    constexpr int row=pitch*sizeof(BytePixel);
+    std::vector<BytePixel> input(pitch*height),output(input);
+    std::vector<Pixel> upload(pitch*height),result(upload);
+    for (int k=0;k<pitch*height;++k) {
+        for (int i=0;i<4;++i) {
+            input[k][i]=static_cast<unsigned char>(k*(17+i*2)+i*39);
+            upload[k][3-i]=input[k][i]/255.f;
+        }
+    }
+    driver.call("cuMemcpyHtoD_v2",driver.input,upload.data(),bytes);
+    const Image src{input.data(),width,height,row,Depth::U8,2,4,AlphaMode::Straight};
+    const Output dst{output.data(),width,height,row,Depth::U8,7,5,AlphaMode::Straight};
+    const gpu::Surface base{driver.input,width,height,stride,2,4,8};
+    // The last three columns exercise partial four-pixel spans. Include
+    // both endpoint alphas, mixed spans, camera crops and cached rendering.
+    for (int n=0;n<24;++n) {
+        Params p;
+        p.onOriginal=true;
+        p.mask=Mask(1+(n/2)%3);
+        p.color={.153f,.81f,.28f}; p.opacity=n%3 ? 1 : .5;
+        p.shape=Shape(1+n%6); p.centerX=34.39; p.centerY=47.25;
+        p.size=10; p.spacingX=8; p.spacingY=11;
+        p.angle=n*11.87;
+        if (n>=12) {
+            p.randomSize=.32; p.randomHue=63; p.randomX=1.5;
+            p.sizeMode=SizeMode(1+n%3); p.gridAngle=18.25;
+        }
+        check(render(p,{src,src,src},dst)==Status::Ok,"Byte blend CPU");
+        gpu::Work w{};
+        check(gpu::prepare(w,p,1,1,160,110),"Byte blend dispatch");
+        w.source=w.mask=base; w.selectedMask=1;
+        w.dst={driver.output,width,height,stride,7,5,8};
+        if (p.shape==Shape::Custom) { w.custom=base; w.pyramid=driver.pyramid; }
+        for (int cached=0;cached<=1;++cached) {
+            if (cached && !gpu::cacheBytes(w)) continue;
+            if (cached) w.cache=driver.cache;
+            check(gpu::render(driver.device,driver.context,nullptr,w)==gpu::Result::Ok,"Byte blend CUDA");
+            driver.call("cuMemcpyDtoH_v2",result.data(),driver.output,bytes);
+            for (int y=0;y<height;++y) for (int x=0;x<width;++x) {
+                const int k=y*pitch+x;
+                for (int c=0;c<4;++c) {
+                    const auto actual=result[k][3-c]*255;
+                    if (!(std::abs(actual-output[k][c])<1.e-4)) {
+                        std::cerr<<"case "<<n<<" cache "<<cached<<" at "<<x<<","<<y<<" ch "<<c
+                                 <<" expected "<<int(output[k][c])<<" got "<<actual<<'\n';
+                        throw std::runtime_error("8 bpc straight color mismatch");
+                    }
+                }
+            }
+        }
+    }
+    std::cout<<"PASS 24 straight 8 bpc blends including partial spans and cache replay\n";
+}
+
 void stress(Driver& driver) {
     // Odd oversized alpha, padding, an off-center crop, and a one-pixel
     // filament. The first mip uses a stride larger than two.
@@ -354,7 +410,7 @@ int main(int argc,char** argv) {
         if (!driver.lib) return 77;
         initialize(driver);
         if (argc==2 && std::string_view(argv[1])=="--bench") benchmark(driver);
-        else { exercise(driver); stress(driver); }
+        else { exercise(driver); straight8(driver); stress(driver); }
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

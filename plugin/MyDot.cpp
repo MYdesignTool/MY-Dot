@@ -36,7 +36,8 @@ namespace {
 using namespace mydot;
 
 static_assert(MYDOT_VERSION == PF_VERSION(0, 1, 0, PF_Stage_DEVELOP, MYDOT_BUILD));
-static_assert(MYDOT_FLAGS == (PF_OutFlag_CUSTOM_UI | PF_OutFlag_DEEP_COLOR_AWARE | PF_OutFlag_SEND_UPDATE_PARAMS_UI |
+static_assert(MYDOT_FLAGS == (PF_OutFlag_CUSTOM_UI | PF_OutFlag_I_DO_DIALOG |
+                             PF_OutFlag_DEEP_COLOR_AWARE | PF_OutFlag_SEND_UPDATE_PARAMS_UI |
                              PF_OutFlag_USE_OUTPUT_EXTENT));
 static_assert(MYDOT_FLAGS2 == (PF_OutFlag2_SUPPORTS_SMART_RENDER | PF_OutFlag2_FLOAT_COLOR_AWARE |
                               PF_OutFlag2_SUPPORTS_GPU_RENDER_F32 |
@@ -46,8 +47,8 @@ static_assert(sizeof(PF_Pixel) == 4 && sizeof(PF_Pixel16) == 8 && sizeof(PF_Pixe
 
 // AE array positions. Persistent disk IDs below are independent of position.
 enum Index {
-    Input, BasicGroup, S01, S02, S03, S04, S05, S07, S08, S09,
-    G02, G03, G04, G06, H01, H02, M01, M02, M04, B01, BasicEnd,
+    Input, S01, S02, S03, S04, S05, S07, S08, S09,
+    G02, G03, G04, G06, H01, H02, M01, M02, M04, B01,
     RandomGroup, R03, R04, R06, R07, R08, R09, R10, R11, R12, RandomEnd,
     EffectorGroup, E01, E02, E03, E04, E05, E06, E07, E09, E11, E12, E13, E14, E15, EffectorEnd,
     Count
@@ -103,7 +104,6 @@ PF_Err setupParams(PF_InData* in_data, PF_OutData* out) {
     constexpr auto fine = PF_Precision_HUNDREDTHS;
     PF_ParamDef def{};
 
-    PF_ADD_TOPICX(Label(L"基础设置", "Basic Settings"), 0, 100);
     PF_ADD_POPUPX(Label(L"形状", "Shape"), 6, 1, shapes, watch, 101);
     PF_ADD_FLOAT_SLIDERX_DISABLED(Label(L"圆角半径", "Roundness"), 0, 100, 0, 100, 25, fine, percent, 0, 102);
     def = {};
@@ -134,14 +134,12 @@ PF_Err setupParams(PF_InData* in_data, PF_OutData* out) {
     PF_ADD_CHECKBOXX(Label(L"反转遮罩", "Invert Mask"), FALSE, 0, 404);
     static const Label backgrounds(L"在透明上|在原图层上", "On Transparent|On Original Layer");
     PF_ADD_POPUPX(Label(L"背景", "Background"), 2, 1, backgrounds, 0, 601);
-    def = {};
-    PF_END_TOPIC(199);
 
     PF_ADD_TOPICX(Label(L"随机化", "Randomization"), collapsed, 500);
     def = {};
     PF_ADD_SLIDER(Label(L"随机种子", "Random Seed"), -1000000, 1000000, 0, 1000, 0, 503);
     PF_ADD_FLOAT_SLIDERX(Label(L"大小", "Size"), 0, 100, 0, 100, 0, fine, percent, 0, 504);
-    PF_ADD_FLOAT_SLIDERX(Label(L"旋转 (°)", "Rotation (deg)"), 0, 3600, 0, 180, 0, fine, 0, collapsed, 506);
+    PF_ADD_FLOAT_SLIDERX(Label(L"旋转", "Rotation"), 0, 3600, 0, 180, 0, fine, 0, collapsed, 506);
     PF_ADD_FLOAT_SLIDERX(Label(L"不透明度", "Opacity"), 0, 100, 0, 100, 0, fine, percent, 0, 507);
     PF_ADD_FLOAT_SLIDERX(Label(L"距离 X", "Distance X"), 0, 30000, 0, 100, 0, fine, 0, 0, 508);
     PF_ADD_FLOAT_SLIDERX(Label(L"距离 Y", "Distance Y"), 0, 30000, 0, 100, 0, fine, 0, 0, 509);
@@ -424,7 +422,7 @@ void preRender(PF_InData* in, PF_PreRenderExtra* extra) {
 
     auto frame = std::make_unique<Frame>();
     frame->params = readParams(in, nullptr);
-    const auto& p = frame->params;
+    auto& p = frame->params;
     auto checkout = [&](Index layer, A_long id, PF_LRect r, PF_ChannelMask channels) {
         PF_RenderRequest req = request;
         req.rect = r;
@@ -439,7 +437,24 @@ void preRender(PF_InData* in, PF_PreRenderExtra* extra) {
     if (halftone || p.mask == Mask::Default || p.onOriginal) {
         const auto region = halftone ? intersect(centers, bounds) : tile;
         const auto channels = p.onOriginal || p.sizeMode == SizeMode::Luminance ? PF_ChannelMask_ARGB : PF_ChannelMask_ALPHA;
-        frame->source = !empty(checkout(Input, Input, region, channels).result_rect);
+        const auto input = checkout(Input, Input, region, channels);
+        frame->source = !empty(input.result_rect);
+        // Skip a large transfer of known opaque alpha. Keep normal input
+        // checkout on smaller jobs: AE 23.5 can serialize GPU callbacks when
+        // a frame has no input pixels to acquire. GPU worlds use 16 bytes/px.
+        constexpr long long transferThreshold = 64LL * 1024 * 1024;
+        const auto& r = input.result_rect;
+        const auto tileBytes = 16LL * (tile.right-tile.left) * (tile.bottom-tile.top);
+        if (tileBytes>=transferThreshold && input.solid && r.left<=tile.left && r.top<=tile.top &&
+            r.right>=tile.right && r.bottom>=tile.bottom && p.mask==Mask::Default && !p.invertMask) {
+            p.mask = Mask::None;
+            frame->source = halftone || p.onOriginal;
+        }
+#ifdef MYDOT_QA
+        if (in->width>=3840)
+            qa::record("source",in->current_time,in->time_scale,input.result_rect.right-input.result_rect.left,
+                       input.result_rect.bottom-input.result_rect.top,input.solid,frame->source);
+#endif
     }
     if (needsMap(p)) {
         const auto full = checkout(E07, Count + 1, {}, PF_ChannelMask_ARGB).max_result_rect;
@@ -616,9 +631,15 @@ void gpuRender(PF_InData* in, PF_SmartRenderExtra* extra) {
     if (frame->custom) job.custom = pixels(S03);
     if (frame->mask) job.mask = pixels(M02);
     if (frame->map) job.map = pixels(E07);
+#ifdef MYDOT_QA
+    trace.stage("inputs");
+#endif
     PF_EffectWorld* dst = nullptr;
     check(extra->cb->checkout_output(in->effect_ref,&dst));
     job.dst = surface(dst);
+#ifdef MYDOT_QA
+    trace.stage("output");
+#endif
     if (!job.dst.data) return;
     const auto bytes = gpu::scratchBytes(job.custom);
     const auto cache = gpu::cacheBytes(job);
@@ -633,9 +654,26 @@ void gpuRender(PF_InData* in, PF_SmartRenderExtra* extra) {
         if (!memory) throw PF_Err(PF_Err_OUT_OF_MEMORY);
     }
     if (bytes) job.pyramid = static_cast<gpu::Pyramid*>(memory);
+#ifdef MYDOT_QA
+    trace.stage("scratch");
+    char profile[2]{};
+    if (in->width>=3840 && GetEnvironmentVariableA("MYDOT_PROFILE_GPU",profile,2)==1 && profile[0]=='1') {
+        if (!gpu::waitForInputs(request.gpu_data,info.contextPV,info.command_queuePV)) {
+            if (memory) check(devices->FreeDeviceMemory(in->effect_ref,request.device_index,memory));
+            throw PF_Err(PF_Err_INTERNAL_STRUCT_DAMAGED);
+        }
+        trace.stage("pending");
+    }
+#endif
     auto cancel = [](void* ctx) { return PF_ABORT(static_cast<PF_InData*>(ctx)) != PF_Err_NONE; };
     const auto result = gpu::render(request.gpu_data,info.contextPV,info.command_queuePV,job,cancel,in);
+#ifdef MYDOT_QA
+    trace.stage("device");
+#endif
     if (memory) check(devices->FreeDeviceMemory(in->effect_ref,request.device_index,memory));
+#ifdef MYDOT_QA
+    trace.stage("release");
+#endif
     if (result==gpu::Result::Cancelled) throw PF_Err(PF_Interrupt_CANCEL);
     if (result!=gpu::Result::Ok) throw PF_Err(PF_Err_INTERNAL_STRUCT_DAMAGED);
 }
@@ -686,7 +724,10 @@ extern "C" DllExport PF_Err EffectMain(PF_Cmd cmd, PF_InData* in_data, PF_OutDat
     try {
         switch (cmd) {
         case PF_Cmd_ABOUT:
-            sprintf_s(out->return_msg, "MY Dot 0.1.0 (dev %d)\rDot grid and halftone", MYDOT_BUILD);
+        case PF_Cmd_DO_DIALOG:
+            // AE presents return_msg as an informational dialog. No parameter
+            // or sequence data changes, and no prompt when adding the effect.
+            sprintf_s(out->return_msg, "%s v0.1.0 (dev %d)", MYDOT_NAME, MYDOT_BUILD);
             break;
         case PF_Cmd_GLOBAL_SETUP: setupGlobal(in_data, out); break;
         case PF_Cmd_GLOBAL_SETDOWN:

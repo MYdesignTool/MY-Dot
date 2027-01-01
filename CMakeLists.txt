@@ -66,13 +66,23 @@ if(AE_SDK_ROOT)
     add_custom_command(OUTPUT "${ptx}"
         COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/cmake/nvrtc.py" "${MYDOT_NVRTC}" "${ptx}"
         DEPENDS cmake/nvrtc.py "${MYDOT_NVRTC}" plugin/gpu/Dots.cu plugin/gpu/Work.h
-                include/mydot/params.h src/sampling.h src/stamp.h src/dot.h src/alpha_math.h plugin/gpu/Pyramid.cuh
+                include/mydot/params.h src/sampling.h src/stamp.h src/dot.h src/alpha_math.h src/composite8.h
+                src/alpha8_rounding.h plugin/gpu/Pyramid.cuh
         VERBATIM)
     add_library(mydot_cuda STATIC plugin/gpu/Device.cpp "${ptx}")
     target_include_directories(mydot_cuda PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
     target_link_libraries(mydot_cuda PUBLIC mydot_core)
     target_link_libraries(MyDot PRIVATE mydot_cuda)
     if(BUILD_TESTING)
+        add_executable(mydot_options_tests tests/options.cpp)
+        target_include_directories(mydot_options_tests PRIVATE plugin)
+        target_include_directories(mydot_options_tests SYSTEM PRIVATE "${AE_SDK_ROOT}/Headers"
+            "${AE_SDK_ROOT}/Headers/SP" "${AE_SDK_ROOT}/Util")
+        if(MYDOT_QA)
+            target_compile_definitions(mydot_options_tests PRIVATE MYDOT_QA)
+        endif()
+        add_dependencies(mydot_options_tests MyDot)
+        add_test(NAME options COMMAND mydot_options_tests "$<TARGET_FILE:MyDot>")
         add_executable(mydot_cuda_tests tests/cuda.cpp)
         target_link_libraries(mydot_cuda_tests PRIVATE mydot_cuda)
         add_test(NAME cuda_pixels COMMAND mydot_cuda_tests)
@@ -85,7 +95,7 @@ if(AE_SDK_ROOT)
     endif()
     set_target_properties(MyDot PROPERTIES OUTPUT_NAME "MY Dot" PREFIX "" SUFFIX ".aex")
     if(MYDOT_QA)
-        target_compile_definitions(MyDot PRIVATE MYDOT_QA)
+        target_compile_definitions(mydot_cuda PUBLIC MYDOT_QA)
         target_include_directories(MyDot PRIVATE tests/host)
         set_target_properties(MyDot PROPERTIES OUTPUT_NAME "DotQA")
     endif()

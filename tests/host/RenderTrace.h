@@ -21,7 +21,14 @@ inline void record(const char* kind, long t, long scale, long w, long h, long lo
 struct RenderTrace {
     PF_InData* in;
     const char* kind;
-    LARGE_INTEGER start{};
+    LARGE_INTEGER start{}, checkpoints[6]{};
+    const char* stages[6]{};
+    int used=0;
+    void stage(const char* name) {
+        if (used==6 || in->width<3840) return;
+        stages[used]=name;
+        QueryPerformanceCounter(&checkpoints[used++]);
+    }
     RenderTrace(PF_InData* data, const char* path):in(data),kind(path) {
         QueryPerformanceCounter(&start);
     }
@@ -29,6 +36,12 @@ struct RenderTrace {
         LARGE_INTEGER stop{};
         QueryPerformanceCounter(&stop);
         record(kind, in->current_time,in->time_scale,in->width,in->height,start.QuadPart,stop.QuadPart);
+        // Emit only after taking the end timestamp. Avoid file access inside measured spans.
+        auto prev=start.QuadPart;
+        for (int i=0;i<used;++i) {
+            record(stages[i],in->current_time,in->time_scale,in->width,in->height,prev,checkpoints[i].QuadPart);
+            prev=checkpoints[i].QuadPart;
+        }
     }
 };
 }

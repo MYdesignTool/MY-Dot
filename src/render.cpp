@@ -1,4 +1,5 @@
 #include "dot.h"
+#include "composite8.h"
 
 #include <array>
 #include <new>
@@ -155,13 +156,39 @@ struct Renderer {
         return p.invertMask ? 1-a : a;
     }
 
+    void finish8(const Tile& t) const {
+        for (int y=0;y<t.height;++y) {
+            for (int x=0;x<t.width;x+=4) {
+                const int count=std::min(4,t.width-x);
+                const auto* dots=&buffer[y*tileW+x];
+                float masks[4]{};
+                bool clear=true, opaque=true;
+                for (int lane=0;lane<count;++lane) {
+                    masks[lane]=dots[lane].a ? maskAt(t.x+x+lane,t.y+y) : 1;
+                    const int alpha=code8(dots[lane].a*masks[lane]);
+                    clear &= alpha==0;
+                    opaque &= alpha==255;
+                }
+                for (int lane=0;lane<count;++lane) {
+                    const int dx=t.x+x+lane, dy=t.y+y;
+                    const auto base=loadPixel(in.source,out.originX+dx-in.source.originX,
+                                                        out.originY+dy-in.source.originY);
+                    store(out,dx,dy,overOriginal8(dots[lane],masks[lane],base,clear||opaque));
+                }
+            }
+        }
+    }
+
     void finish(const Tile& t) const {
+        if (p.onOriginal && out.depth==Depth::U8 && out.alphaMode==AlphaMode::Straight &&
+            in.source.alphaMode==AlphaMode::Straight) return finish8(t);
         for (int y = 0; y < t.height; ++y) {
             for (int x = 0; x < t.width; ++x) {
                 Pixel d = buffer[y*tileW+x];
                 // Mask the composite once so overlaps cannot amplify the mask.
                 const float m = d.a ? maskAt(t.x+x,t.y+y) : 1;
-                write(out,t.x+x,t.y+y,composite(d,m,p,in.source,out.originX+t.x+x,out.originY+t.y+y));
+                const int ox=out.originX+t.x+x, oy=out.originY+t.y+y;
+                write(out,t.x+x,t.y+y,composite(d,m,p,in.source,ox,oy));
             }
         }
     }
