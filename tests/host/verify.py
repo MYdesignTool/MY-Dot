@@ -3,7 +3,7 @@ import json
 import math
 import sys
 from pathlib import Path
-from PIL import Image
+from PIL import Image, ImageChops
 
 folder = Path(sys.argv[1])
 rows = [s.lstrip("\ufeff").split("\t")
@@ -74,6 +74,8 @@ def verify():
           area("shape4") > area("shape5") > 0 and area("shape6") == 0)
     check("alpha-only stamp, hole and soft edge", frame("custom").getpixel((96,48)) ==
           (0,0,255,255) and a("custom") == 0 and 126 <= a("custom",96,80) <= 129)
+    check("custom stamp follows the current frame and rewinds",
+          a("stampFilled") == 255 and same("custom","stampRewind"))
     check("no assigned layer bypasses mask", same("custom","unassignedMask"))
     check("external alpha independent of stamp", a("mask",32,48) == a("inverted",160,48) == 255 and
           a("mask",160,48) == a("inverted",32,48) == 0 and same("custom","unmasked"))
@@ -89,6 +91,17 @@ def verify():
     check("source mask vs none", a("defaultMask",32) == a("noMask",160) == 255 and a("defaultMask",160) == 0)
     check("alpha halftone", a("alpha",32) == a("alphaInv",160) == 255 and
           a("alpha",160) == a("alphaInv",32) == 0)
+    for source,label in (("2","luma"),("3","alpha")):
+        for name in ("ramp","reversed"):
+            values = []
+            for k in range(6):
+                box = (32*k,32,32*(k+1),96)
+                hist = frame(name+source).getchannel("A").crop(box).histogram()
+                values.append(sum(i*n for i,n in enumerate(hist))/(255*math.pi*12**2))
+            metrics.setdefault("disk_area_ratios", {})[name+source] = values
+            levels = range(6) if name == "ramp" else reversed(range(6))
+            check(label+" "+name+" diameter at six levels",
+                  all(abs(v-(k/5)**2) < .01 for v,k in zip(values,levels)))
     for k in ("keys","copy","reopened"):
         values = next(row[1:] for row in rows if row[0] == k)
         check(k + " sub-step interpolation and seed", close_values("10.123,22.625,35.127,77", ",".join(values)))
@@ -101,6 +114,21 @@ def verify():
     def profile(name, expected):
         return all(abs(a(name,x) - 255*v) <= 1.01 for x,v in zip((32,96,160), expected))
     check("field map uses red luminance", profile("map", (.7874, .8937, 1)))
+    check("E02 translates sampling without moving grid",
+          profile("mapRight", (1,.7874,.8937)) and profile("mapOrigin",(1,1,1))
+          and same("map","mapReset"))
+    check("G04 moves dots independently of the field",
+          ["independent","80,64","96,64"] in rows and a("gridMoved") == 0 and
+          abs(a("gridMoved",80) - 255*.7874) <= 1)
+    selection = [row[1:] for row in rows if row[0] == "selection"]
+    metrics["effect_selection"] = selection
+    phases = [("midBefore","0"), ("midAfter","0"), ("selectedBefore","1"), ("selectedAfter","1")]
+    check("effect selection does not appear in output",
+          len(selection) == len(phases) and
+          all(label == phase and target == active == selection[0][1] and viewer == layer == "1" and
+              effect == expected and float(t) == .5
+              for (label,target,active,viewer,layer,effect,t), (phase,expected) in zip(selection,phases)) and
+          same("selected","mid"))
     check("radial weights", profile("field2", (.5,0,.5)) and a("field2",96,0) in (127,128))
     check("ring weights", profile("field3", (0,1,0)))
     check("linear weights", profile("field4", (.15625,.5,.84375)))
@@ -133,13 +161,22 @@ def verify():
     metrics["alpha_samples"] = samples
     metrics["color_samples"] = colors
     for depth, tolerance in ((8, .5/255 + 1e-6), (16, .5/32768 + 1e-6), (32, 1e-6)):
+        alpha_diff = {}
+        for t in ("start","mid","end"):
+            ch = frame("anim%d_%s" % (depth,t)).getchannel("A")
+            alpha_diff[t] = ImageChops.difference(ch,frame(t).getchannel("A")).getextrema()[1]
+        metrics.setdefault("animation_max_alpha_delta", {})[depth] = alpha_diff
+        check(str(depth) + " bpc animated field alpha across all pixels", max(alpha_diff.values()) <= 1)
         value, opacity, error = samples[depth]
         check(str(depth) + " bpc alpha probe", not error and
               abs(float(value) - float(opacity)/100) <= tolerance and
               abs(a("depth" + str(depth))/255 - .37123) < .005)
-        actual, expected = [list(map(float, s.split(","))) for s in colors[depth]]
-        check(str(depth) + " bpc RGB probe", len(actual) == 3 and
-              all(abs(v-e) <= tolerance for v,e in zip(actual,expected)))
+        actual, control = [list(map(float, s.split(","))) for s in colors[depth]]
+        target = (0.38917, 0.76253, 0.17851, 1)
+        check(str(depth) + " bpc RGB probe", len(actual) == 3 and len(control) == 4 and
+              all(abs(v-e) <= 1e-6 for v,e in zip(control,target)) and
+              all(abs(v-e) <= tolerance for v,e in zip(actual,control)) and
+              all(abs(v-e) <= tolerance for v,e in zip(actual,target)))
         reference = frame("native" + str(depth)).getpixel((96,64))
         result = frame("depth" + str(depth)).getpixel((96,64))
         background = frame("overWhite" + str(depth)).getpixel((96,64))

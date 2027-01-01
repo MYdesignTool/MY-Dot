@@ -4,7 +4,9 @@ param(
     [string]$Binary = "$PSScriptRoot\..\..\build\Release\MY Dot.aex",
     [string]$Python = "python",
     [ValidateRange(30,900)][int]$TimeoutSeconds = 180,
-    [switch]$Execute
+    [switch]$Execute,
+    [switch]$Interactive,
+    [switch]$PanelProbe
 )
 
 $ErrorActionPreference = 'Stop'
@@ -15,6 +17,10 @@ $hostExe = Get-Item -LiteralPath (Join-Path $SupportFiles 'AfterFX.exe')
 $plugins = (Resolve-Path -LiteralPath (Join-Path $SupportFiles 'Plug-ins')).Path
 $binaryFile = Get-Item -LiteralPath $Binary
 $hash = (Get-FileHash -LiteralPath $binaryFile.FullName).Hash
+if ($Interactive -and $PanelProbe) { throw 'Choose either interactive or automated panel verification.' }
+$useViewer = $Interactive -or $PanelProbe
+$fixture = if ($useViewer) { 'interactive.jsx' } else { 'entry.jsx' }
+$verifier = if ($PanelProbe) { 'probe.py' } else { 'verify.py' }
 $testLink = Join-Path $plugins "MyDotTest-$runId"
 $testPlugin = Join-Path $testLink 'MY Dot.aex'
 $before = @(Get-Process -Name AfterFX -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
@@ -32,22 +38,36 @@ $record = [ordered]@{
     runId=$runId; folder=$folder; hostPath=$hostExe.FullName; version=$hostExe.VersionInfo.ProductVersion
     priorPids=$before; timeoutSeconds=$TimeoutSeconds; matchName='MY Dot'; originalInstalls=@(Get-OtherInstallations)
     binary=$binaryFile.FullName; sha256=$hash; temporaryPath=$testPlugin
-    scriptHash=(Get-FileHash -LiteralPath "$PSScriptRoot\entry.jsx").Hash
-    verifierHash=(Get-FileHash -LiteralPath "$PSScriptRoot\verify.py").Hash
+    fixture=$fixture; scriptHash=(Get-FileHash -LiteralPath "$PSScriptRoot\$fixture").Hash
+    verifier=$verifier; verifierHash=(Get-FileHash -LiteralPath "$PSScriptRoot\$verifier").Hash
     ownedPid=$null; cleaned=$false; verified=$false
 }
+if ($useViewer) { $record.interactionFinished = $false }
+if ($PanelProbe) { $record.panelProbeVerified = $false }
 $record | ConvertTo-Json -Depth 4
 if (!$Execute) { return }
 if ($record.originalInstalls.Count -or (Test-Path -LiteralPath $testLink)) {
     throw "Existing MY Dot installation or stage conflict. Use a clean test host."
 }
-& $Python -c 'import PIL.Image'
-if ($LASTEXITCODE) { throw 'Verifier requires Python 3 and Pillow.' }
+if (!$useViewer) {
+    & $Python -c 'import PIL.Image'
+    if ($LASTEXITCODE) { throw 'Verifier requires Python 3 and Pillow.' }
+}
 New-Item -ItemType Directory -Path $folder | Out-Null
 $package = New-Item -ItemType Directory -Path (Join-Path $folder 'package')
 New-Item -ItemType Directory -Path (Join-Path $folder 'frames') | Out-Null
 $stage = Join-Path $package.FullName 'MY Dot.aex'
-Copy-Item -LiteralPath "$PSScriptRoot\entry.jsx" -Destination (Join-Path $folder 'entry.jsx')
+$localFixture = Join-Path $folder $fixture
+$localVerifier = Join-Path $folder $verifier
+Copy-Item -LiteralPath "$PSScriptRoot\$fixture" -Destination $localFixture
+Copy-Item -LiteralPath "$PSScriptRoot\$verifier" -Destination $localVerifier
+function Assert-RunScripts {
+    if ((Get-FileHash -LiteralPath $localFixture).Hash -ne $record.scriptHash -or
+        (Get-FileHash -LiteralPath $localVerifier).Hash -ne $record.verifierHash -or
+        (Get-FileHash -LiteralPath $localEntry).Hash -ne $record.bootstrapHash) {
+        throw 'Run script hash mismatch. See launch.json.'
+    }
+}
 $jsFolder = ConvertTo-Json -InputObject ($folder.Replace('\','/') + '/') -Compress -EscapeHandling EscapeNonAscii
 $bootstrap = @'
 (function (root) {
@@ -55,15 +75,16 @@ $bootstrap = @'
         var marker = new File(root + name);
         if (marker.open("w")) { marker.write(msg); marker.close(); }
     }
-    app.exitAfterLaunchAndEval = true;
+    app.exitAfterLaunchAndEval = !__INTERACTIVE__;
     record("started.txt", app.version);
     $.global.myDotRun = root;
-    try { $.evalFile(new File(root + "entry.jsx")); }
+    try { $.evalFile(new File(root + "__FIXTURE__")); }
     catch (e) { record("error.txt", e.toString() + " line " + e.line); }
-    finally { record("finished.txt", app.version); }
+    finally { if (!__INTERACTIVE__) record("finished.txt", app.version); }
 })(__ROOT__);
 '@
 $localEntry = Join-Path $folder 'start.jsx'
+$bootstrap = $bootstrap.Replace('__INTERACTIVE__', $useViewer.ToString().ToLowerInvariant()).Replace('__FIXTURE__',$fixture)
 [IO.File]::WriteAllText($localEntry, $bootstrap.Replace('__ROOT__',$jsFolder), [Text.Encoding]::ASCII)
 $record.bootstrapHash = (Get-FileHash -LiteralPath $localEntry).Hash
 Copy-Item -LiteralPath $binaryFile.FullName -Destination $stage
@@ -75,28 +96,56 @@ Save-Run
 $proc = $null
 $placed = $false
 try {
+    Assert-RunScripts
     New-Item -ItemType Junction -Path $testLink -Target $package.FullName | Out-Null
     $placed = $true
     if ((Get-FileHash -LiteralPath $testPlugin).Hash -ne $hash) { throw 'Plugin hash mismatch' }
     $start = Get-Date
     $scriptPath = $localEntry.Replace('\','/').Replace("'", "\'")
-    $proc = Start-Process -FilePath $hostExe.FullName -WorkingDirectory $hostExe.DirectoryName -ArgumentList "-m -s ""$.evalFile(new File('$scriptPath'));""" -PassThru -WindowStyle Hidden
+    $style = if ($Interactive) { 'Normal' } else { 'Hidden' }
+    $options = @{}
+    if ($PanelProbe) { $options.Environment = @{ MYDOT_PANEL_LOG = (Join-Path $folder 'panel.jsonl') } }
+    $proc = Start-Process -FilePath $hostExe.FullName -WorkingDirectory $hostExe.DirectoryName -ArgumentList "-m -s ""$.evalFile(new File('$scriptPath'));""" -PassThru -WindowStyle $style @options
     if ($before -contains $proc.Id -or $proc.StartTime -lt $start.AddSeconds(-1) -or
         $proc.Path -ne $hostExe.FullName) { throw 'Cannot verify ownership of AE process' }
     $record.ownedPid = $proc.Id
     Save-Run
+    if ($PanelProbe) {
+        & $Python $localVerifier $folder $TimeoutSeconds
+        $probeExit = $LASTEXITCODE
+    }
     while (!(Test-Path -LiteralPath (Join-Path $folder 'finished.txt'))) {
+        if (Test-Path -LiteralPath (Join-Path $folder 'error.txt')) { break }
         if ($proc.HasExited) { throw "AE exited before finishing the fixture. Exit code $($proc.ExitCode)" }
         if ((Get-Date) -gt $start.AddSeconds($TimeoutSeconds)) { throw 'AE host timeout' }
         Start-Sleep -Milliseconds 350
     }
     if (Test-Path -LiteralPath (Join-Path $folder 'error.txt')) { throw (Get-Content -Raw -LiteralPath (Join-Path $folder 'error.txt')) }
+    if (!$proc.WaitForExit(20000) -or $proc.ExitCode -ne 0) { throw 'AE did not exit normally' }
+    Assert-RunScripts
+    if ($useViewer) {
+        # No automatic pass: human-visible handles and real drag/readback evidence are required.
+        if (Test-Path -LiteralPath (Join-Path $folder 'errors.tsv')) { throw 'Interactive command failed. See errors.tsv.' }
+        $events = Join-Path $folder 'events.tsv'
+        if (!(Test-Path -LiteralPath (Join-Path $folder 'ready.txt')) -or
+            !(Test-Path -LiteralPath $events) -or
+            (Get-Content -LiteralPath $events -Tail 1) -notmatch '^\d+\tquit\t' -or
+            (Get-Content -LiteralPath (Join-Path $folder 'finished.txt') -Raw).Trim() -ne 'Closed test project') {
+            throw 'Incomplete interactive session. See events.tsv and finished.txt.'
+        }
+        $record.interactionFinished = $true
+        if ($PanelProbe) {
+            if ($probeExit -ne 0) { throw 'Panel geometry verification failed. See panel-results.json.' }
+            $record.panelProbeVerified = $true
+        }
+        return
+    }
     $steps = Join-Path $folder 'steps.tsv'
     if (!(Test-Path -LiteralPath $steps) -or (Get-Content -LiteralPath $steps -Tail 1) -ne 'complete') {
         if (Test-Path -LiteralPath $steps) { Get-Content -LiteralPath $steps -Tail 5 }
         throw 'Incomplete fixture. See steps.tsv.'
     }
-    & $Python "$PSScriptRoot\verify.py" $folder
+    & $Python $localVerifier $folder
     if ($LASTEXITCODE) { throw 'Host evidence validation failed' }
     $record.verified = $true
 } finally {

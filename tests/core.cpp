@@ -661,6 +661,34 @@ void effectorMap() {
     }
 }
 
+void translatedMap() {
+    auto p = oneDot();
+    p.size = 10;
+    p.opacity = 0;
+    auto& e = p.effector;
+    e.enabled = true;
+    e.field = Field::Map;
+    e.opacity = 1;
+    e.x = e.y = 32;
+    Control c;
+    c.layerWidth = c.layerHeight = 64;
+    Frame<> tex(4,4,{1,1,1,1});
+    Inputs images{{},{},{},tex.view(30,30)};
+    near(draw(p, images, 64,64,c).alpha(32,32),1);
+    e.x = 34;
+    near(draw(p, images, 8,8,c,28,28).alpha(4,4),0.5);
+    e.x = 35;
+    near(mass(draw(p, images, 64,64,c)),0);
+    e.x = e.y = 0; // (0,0) is a real position, not an automatic center sentinel.
+    images.map = tex.view(62,62);
+    near(draw(p, images, 64,64,c).alpha(32,32),1);
+    c.scaleX = c.scaleY = 0.5;
+    images.map = tex.view(30,30);
+    near(draw(p, images, 32,32,c).alpha(16,16),1);
+    near(p.centerX,32);
+    near(p.centerY,32);
+}
+
 void effectorChannels() {
     auto p = oneDot();
     p.size = 24;
@@ -822,6 +850,7 @@ int main() {
         {"T15 effector defaults, bypass and missing map", effectorBypass},
         {"T15 radial and linear fields, mirrors and falloff", effectorFields},
         {"T15/T16 independent map, source, mask and shape", effectorMap},
+        {"T18/T19 translated map, cropped input, zero position and preview", translatedMap},
         {"T16 independent size, opacity, rotation and HSV offsets", effectorChannels},
         {"T17 animated field, enlarged ROI, previews and depths", effectorSampling}
     };

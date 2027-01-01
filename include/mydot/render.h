@@ -28,6 +28,10 @@ struct Effector {
         return enabled && diameter > 0 &&
             (size || opacity || rotation || hue || saturation || value);
     }
+    // A map keeps its original registration until E02 moves. The frame
+    // dimensions here are full-resolution layer dimensions, never ROI bounds.
+    double mapOffsetX(double width) const { return width > 0 ? x - width * 0.5 : 0; }
+    double mapOffsetY(double height) const { return height > 0 ? y - height * 0.5 : 0; }
 };
 struct Params {
     Shape shape = Shape::Circle;
@@ -76,6 +80,8 @@ struct Control {
     double scaleX = 1, scaleY = 1;
     bool (*cancelled)(void*) = nullptr;
     void* context = nullptr;
+    // Supply both dimensions to translate a custom map relative to the layer center.
+    int layerWidth = 0, layerHeight = 0;
 };
 
 // Percentage controls are fractions. Random amplitudes are symmetric about zero.

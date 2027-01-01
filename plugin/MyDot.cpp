@@ -20,6 +20,7 @@
 #include <Windows.h>
 
 #include "MyDotVersion.h"
+#include "OverlayUI.h"
 #include "mydot/render.h"
 
 #include <algorithm>
@@ -29,8 +30,8 @@
 namespace {
 using namespace mydot;
 
-static_assert(MYDOT_VERSION == PF_VERSION(0, 1, 0, PF_Stage_DEVELOP, 3));
-static_assert(MYDOT_FLAGS == (PF_OutFlag_DEEP_COLOR_AWARE | PF_OutFlag_SEND_UPDATE_PARAMS_UI |
+static_assert(MYDOT_VERSION == PF_VERSION(0, 1, 0, PF_Stage_DEVELOP, MYDOT_BUILD));
+static_assert(MYDOT_FLAGS == (PF_OutFlag_CUSTOM_UI | PF_OutFlag_DEEP_COLOR_AWARE | PF_OutFlag_SEND_UPDATE_PARAMS_UI |
                              PF_OutFlag_USE_OUTPUT_EXTENT));
 static_assert(MYDOT_FLAGS2 == (PF_OutFlag2_SUPPORTS_SMART_RENDER | PF_OutFlag2_FLOAT_COLOR_AWARE |
                               PF_OutFlag2_PARAM_GROUP_START_COLLAPSED_FLAG));
@@ -189,7 +190,7 @@ PF_Err setupParams(PF_InData* in_data, PF_OutData* out) {
     def = {};
     PF_END_TOPIC(799);
     out->num_params = Count;
-    return PF_Err_NONE;
+    return mydot::registerOverlay(in_data);
 }
 
 void setupGlobal(PF_InData* in_data, PF_OutData* out) {
@@ -233,7 +234,7 @@ void updateUI(PF_InData* in_data, PF_ParamDef* params[]) {
     const bool enabled = params[E01]->u.bd.value != 0;
     const auto field = Field(params[E06]->u.pd.value);
     for (Index i : {E03, E06, E09, E11, E12, E13, E14, E15}) enable(i, enabled);
-    enable(E02, enabled && field != Field::Map);
+    enable(E02, enabled);
     enable(E05, enabled && field != Field::Map);
     enable(E04, enabled && (field == Field::Linear || field == Field::LinearMirror));
     enable(E07, enabled && field == Field::Map);
@@ -429,7 +430,14 @@ void preRender(PF_InData* in, PF_PreRenderExtra* extra) {
     }
     if (needsMap(p)) {
         const auto full = checkout(E07, Count + 1, {}, PF_ChannelMask_ARGB).max_result_rect;
-        const auto region = intersect(centers, full);
+        // Shift the checkout back into the map's space, rounding outwards so
+        // subpixel animation never drops a bilinear tap at a tile boundary.
+        const double dx = p.effector.mapOffsetX(in->width) * sx;
+        const double dy = p.effector.mapOffsetY(in->height) * sy;
+        if (!std::isfinite(dx) || !std::isfinite(dy)) throw PF_Err(PF_Err_BAD_CALLBACK_PARAM);
+        auto edge = [](double x) { return A_long(std::clamp(x, -1.e9, 1.e9)); };
+        const auto region = intersect({edge(std::floor(centers.left - dx)), edge(std::floor(centers.top - dy)),
+                                       edge(std::ceil(centers.right - dx)), edge(std::ceil(centers.bottom - dy))}, full);
         if (!empty(region))
             frame->map = !empty(checkout(E07, E07, region, PF_ChannelMask_ARGB).result_rect);
     }
@@ -485,7 +493,8 @@ void draw(PF_InData* in, PF_OutData* out, const Worlds& worlds, const Params& pa
         output.originY = roi.top;
     }
     Control ctl{scale(in->downsample_x), scale(in->downsample_y),
-                [](void* ctx) { return PF_ABORT(static_cast<PF_InData*>(ctx)) != PF_Err_NONE; }, in};
+                [](void* ctx) { return PF_ABORT(static_cast<PF_InData*>(ctx)) != PF_Err_NONE; }, in,
+                int(in->width), int(in->height)};
     switch (render(params, inputs, output, ctl)) {
     case Status::Ok: return;
     case Status::Cancelled: throw PF_Err(PF_Interrupt_CANCEL);
@@ -568,13 +577,18 @@ extern "C" DllExport PF_Err EffectMain(PF_Cmd cmd, PF_InData* in_data, PF_OutDat
                                         PF_ParamDef* params[], PF_LayerDef* output, void* extra) {
     try {
         switch (cmd) {
-        case PF_Cmd_ABOUT: strcpy_s(out->return_msg, "MY Dot 0.1.0 (dev 3)\rCPU dot grid and halftone"); break;
+        case PF_Cmd_ABOUT:
+            sprintf_s(out->return_msg, "MY Dot 0.1.0 (dev %d)\rCPU dot grid and halftone", MYDOT_BUILD);
+            break;
         case PF_Cmd_GLOBAL_SETUP: setupGlobal(in_data, out); break;
         case PF_Cmd_GLOBAL_SETDOWN:
             if (in_data->global_data) PF_DISPOSE_HANDLE(in_data->global_data);
             out->global_data = nullptr;
             break;
         case PF_Cmd_PARAMS_SETUP: return setupParams(in_data, out);
+        case PF_Cmd_EVENT:
+            return mydot::overlayEvent(in_data, out, params, static_cast<PF_EventExtra*>(extra),
+                                        {E01,E02,E03,E04,E05,E06,E07});
         case PF_Cmd_USER_CHANGED_PARAM:
         case PF_Cmd_UPDATE_PARAMS_UI: updateUI(in_data, params); break;
         case PF_Cmd_SMART_PRE_RENDER: preRender(in_data, static_cast<PF_PreRenderExtra*>(extra)); break;

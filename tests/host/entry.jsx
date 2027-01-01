@@ -30,6 +30,12 @@
         comp.saveFrameToPng(t || 0, f);
         log("frame\t" + name + "\t" + app.project.bitsPerChannel + "\t" + (t || 0));
     }
+    function selectionState(label) {
+        var active = app.project.activeItem, viewer = app.activeViewer;
+        log(["selection",label,comp.id,active ? active.id : -1,
+             Number(!!viewer && viewer.type === ViewerType.VIEWER_COMPOSITION),
+             Number(layer.selected),Number(fx.selected),comp.time].join("\t"));
+    }
     function sub(name) {
         return app.project.items.addComp(name, 192, 128, 1, 2, 24);
     }
@@ -71,11 +77,14 @@
         rect(stamp,40,8,52,52,50);
         rect(stamp,8,24,36,36,100);
         rect(stamp,8,24,68,36,100);
+        rect(stamp,24,24,52,36,100).inPoint = 1;
         var stampLayer = comp.layers.add(stamp);
         stampLayer.enabled = false;
         set(103,stampLayer.index);
         set(104,[0,0,1,1]);
         frame("custom");
+        frame("stampFilled",1.25);
+        frame("stampRewind");
         var mask = sub("MY Dot - left alpha");
         rect(mask,96,128,48,64,100);
         var maskLayer = comp.layers.add(mask);
@@ -127,7 +136,7 @@
                 rgb.push(slider.valueAtTime(0,false)/10000);
                 if (slider.expressionError) throw Error(slider.expressionError);
             }
-            log("rgb\t" + depths[j] + "\t" + rgb.join(",") + "\t" + String(prop(104).value));
+            log("rgb\t" + app.project.bitsPerChannel + "\t" + rgb.join(",") + "\t" + String(prop(104).value));
             set(104,[0,0,1,1]); set(109,37.123);
         }
         white.remove(); probe.remove();
@@ -178,6 +187,24 @@
         set(301,3); frame("alpha");
         set(302,1); frame("alphaInv");
 
+        // Six sample levels, with isolated disks and off-center grid alignment.
+        for (var input = 2; input <= 3; ++input) {
+            var ramp = sub("MY Dot - ramp source " + input);
+            for (var band = 0; band < 6; ++band) {
+                var tone = input === 2 ? band / 5 : 1;
+                var strip = ramp.layers.addSolid([tone,tone,tone],"step",32,128,1);
+                var tx = strip.property("ADBE Transform Group");
+                tx.property("ADBE Position").setValue([16+32*band,64]);
+                if (input === 3) tx.property("ADBE Opacity").setValue(20*band);
+            }
+            comp = sub("MY Dot - ramp " + input);
+            attach(comp.layers.add(ramp));
+            set(204,[16,64]); set(202,32); set(203,64); set(105,24);
+            set(401,2); set(301,input);
+            frame("ramp" + input);
+            set(302,1); frame("reversed" + input);
+        }
+
         comp = sub("MY Dot - effector");
         attach(comp.layers.addSolid([1,1,1], "dots", 192, 128, 1));
         set(202,64); set(203,64); set(105,20); set(104,[1,0,0,1]);
@@ -190,6 +217,12 @@
         mapLayer.enabled = false;
         set(707,mapLayer.index);
         frame("map");
+        set(702,[160,64]); frame("mapRight");
+        set(702,[0,0]); frame("mapOrigin");
+        set(702,[96,64]); frame("mapReset");
+        set(204,[80,64]); frame("gridMoved");
+        log("independent\t" + String(prop(204).value) + "\t" + String(prop(702).value));
+        set(204,[96,64]);
         set(703,0); frame("mapZero");
         set(703,256); set(706,2); set(711,0);
         set(709,100); frame("double"); set(709,0);
@@ -218,7 +251,31 @@
             log("reference\t" + j/4 + "\t" + String(point.valueAtTime(j/4,false)) +
                 "\t" + String(prop(702).valueAtTime(j/4,false)));
         }
-        frame("end",1); frame("start"); frame("mid",0.5); frame("repeat",1);
+        frame("end",1); frame("start");
+        var targetViewer = comp.openInViewer();
+        if (!targetViewer) throw Error("Unable to open the effector composition");
+        targetViewer.setActive();
+        comp.time = 0.5;
+        control.selected = false;
+        mapLayer.selected = false;
+        layer.selected = true;
+        fx.selected = false;
+        selectionState("midBefore");
+        frame("mid",0.5);
+        selectionState("midAfter");
+        frame("repeat",1);
+        fx.selected = true;
+        selectionState("selectedBefore");
+        frame("selected",0.5);
+        selectionState("selectedAfter");
+        fx.selected = false;
+        for (j = 0; j < depths.length; ++j) {
+            app.project.bitsPerChannel = depths[j];
+            frame("anim" + depths[j] + "_end",1);
+            frame("anim" + depths[j] + "_start",0);
+            frame("anim" + depths[j] + "_mid",0.5);
+        }
+        app.project.bitsPerChannel = 8;
         comp.resolutionFactor = [2,2];
         comp.saveFrameToPng(0.5,new File(root+"half.png"));
         comp.resolutionFactor = [4,4];

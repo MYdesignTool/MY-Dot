@@ -118,7 +118,8 @@ struct SpatialField {
     double weight(double x, double y, const Control& ctl) const {
         if (!active) return 0;
         if (e.field == Field::Map) {
-            const Pixel texel = sample(map,x*ctl.scaleX,y*ctl.scaleY);
+            const Pixel texel = sample(map, (x-e.mapOffsetX(ctl.layerWidth))*ctl.scaleX,
+                                            (y-e.mapOffsetY(ctl.layerHeight))*ctl.scaleY);
             return luminance(texel)*texel.a;
         }
         const double dx = x-e.x, dy = y-e.y;
