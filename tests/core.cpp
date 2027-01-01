@@ -150,6 +150,14 @@ void customAlpha() {
     for (auto& pixel : stamp.pixels)
         for (auto& channel : pixel) channel *= 0.5f;
     near(draw(p, inputs).alpha(32, 16), 0.25);
+
+    // The last column must not get twice the weight of the first two.
+    Frame<> odd(3, 3, {1, 0, 0, 0});
+    for (int y = 0; y < 3; ++y) odd.at(1, y) = {};
+    p.size = 1;
+    p.angle = 0;
+    p.centerX = p.centerY = 32.5;
+    near(draw(p, {{}, odd.view()}).alpha(32, 32), 2.0 / 3);
 }
 
 void rotation() {
@@ -231,6 +239,14 @@ void halftone() {
     check(SizeMode::Luminance, true, {18, 12, 6, 24 * 0.7874});
     check(SizeMode::Alpha, false, {18, 12, 6, 24});
     check(SizeMode::Alpha, true, {6, 12, 18, 0});
+
+    // A bilinear footprint straddling opaque black and transparent white
+    // must discard hidden RGB *before* interpolation.
+    Frame<> boundary(64, 64, {1, 0, 0, 0});
+    for (int y = 0; y < 64; ++y) boundary.at(32, y) = {0, 1, 1, 1};
+    p = oneDot();
+    p.sizeMode = SizeMode::Luminance;
+    near(mass(draw(p, {boundary.view()})), 0);
 }
 
 void compositing() {
@@ -453,6 +469,310 @@ void depths() {
     integerDepth<std::uint16_t>(p, reference, 32768);
 }
 
+template<class T>
+void straightDepth(double unity, T half) {
+    const double grey = half / unity;
+    const double tolerance = format<T> == Depth::F32 ? 1e-5 : 0.51 / unity;
+    Frame<T> input(64, 64, {half, half, half, half});
+    Frame<T> out(64, 64);
+    auto source = input.view();
+    auto target = out.target();
+    source.alphaMode = target.alphaMode = AlphaMode::Straight;
+    auto check = [&](int x, std::array<double, 4> expected) {
+        for (int c = 0; c < 4; ++c)
+            near(out.at(x, 32)[c] / unity, expected[c], tolerance);
+    };
+    auto p = oneDot();
+    p.shape = Shape::Rectangle;
+    p.centerX = 32.5;
+    p.color = {0, 0, 1};
+    p.opacity = 0.5;
+    p.sizeMode = SizeMode::Luminance;
+    // Straight grey 0.5 with alpha 0.5 halves the diameter only once.
+    // On the right edge x=44.5 is 12 px from the center. For 8-bit input
+    // 128/255 is slightly above 0.5, so include that in the pixel coverage.
+    const double edge = 0.5 + p.size * grey / 2 - 12;
+    CHECK(render(p, {source}, target) == Status::Ok);
+    check(32, {0.5, 0, 0, 1});
+    check(44, {0.5 * edge, 0, 0, 1});
+    check(48, {0, 0, 0, 0});
+
+    p.transparent = false;
+    p.background = {1, 1, 1};
+    CHECK(render(p, {source}, target) == Status::Ok);
+    check(32, {1, 0.5, 0.5, 1});
+    check(44, {1, 1 - 0.5 * edge, 1 - 0.5 * edge, 1});
+    check(48, {1, 1, 1, 1});
+
+    // The same map contributes luminance times alpha, about 0.25.
+    p.transparent = true;
+    p.effector.enabled = true;
+    p.effector.field = Field::Map;
+    p.effector.opacity = 1;
+    CHECK(render(p, {source, {}, {}, source}, target) == Status::Ok);
+    check(32, {0.5 + grey * grey, 0, 0, 1});
+    check(44, {(0.5 + grey * grey) * edge, 0, 0, 1});
+}
+
+void straightAlpha() {
+    straightDepth<std::uint8_t>(255, 128);
+    straightDepth<std::uint16_t>(32768, 16384);
+    straightDepth<float>(1, 0.5f);
+}
+
+void effectorBypass() {
+    auto p = oneDot();
+    p.shape = Shape::Star;
+    p.color = {0.7f, 0.2f, 0.4f};
+    p.size = 15;
+    p.spacingX = p.spacingY = 18;
+    p.randomX = p.randomAngle = 3;
+    p.randomHue = 75;
+    p.randomOpacity = 0.4;
+    auto& e = p.effector;
+    CHECK(!e.enabled && e.diameter == 200 && e.field == Field::Radial);
+    CHECK(e.falloff == 1 && e.angle == 0);
+    CHECK(!e.size && !e.opacity && !e.rotation && !e.hue && !e.saturation && !e.value);
+    auto before = draw(p);
+    Frame<> white(64, 64, {1, 1, 1, 1});
+    Inputs images{{}, {}, {}, white.view()};
+    e.x = e.y = 32;
+    e.enabled = true;
+    for (auto field : {Field::Map, Field::Radial, Field::RadialMirror,
+                       Field::Linear, Field::LinearMirror}) {
+        e.field = field;
+        CHECK(draw(p, images).pixels == before.pixels);
+    }
+    e.field = Field::Radial;
+    e.size = 2;
+    e.opacity = -0.8;
+    e.rotation = 120;
+    e.hue = 180;
+    e.saturation = 1;
+    e.value = -0.2;
+    CHECK(draw(p, images).pixels != before.pixels);
+    e.enabled = false;
+    CHECK(draw(p, images).pixels == before.pixels);
+    e.enabled = true;
+    e.diameter = 0;
+    CHECK(draw(p, images).pixels == before.pixels);
+    e.diameter = 200;
+    e.field = Field::Map;
+    CHECK(draw(p).pixels == before.pixels);
+}
+
+void effectorFields() {
+    auto p = oneDot();
+    p.opacity = 0.25;
+    auto& e = p.effector;
+    e.enabled = true;
+    e.diameter = 64;
+    e.opacity = 0.5;
+    auto weight = [&](double dx, double dy = 0) {
+        e.x = p.centerX - dx;
+        e.y = p.centerY - dy;
+        return (draw(p).alpha(32, 32) - p.opacity) / e.opacity;
+    };
+    // Smoothstep at 1, 3/4, 1/2, 1/4 and 0 respectively.
+    near(weight(0), 1);
+    near(weight(8), 0.84375);
+    near(weight(0, -16), 0.5);
+    near(weight(24), 0.15625);
+    near(weight(32), 0);
+    e.falloff = 0.5;
+    near(weight(16), 1);
+    near(weight(24), 0.5);
+    e.falloff = 0;
+    near(weight(31.99), 1);
+    near(weight(32), 0);
+    e.falloff = 1;
+    e.field = Field::RadialMirror;
+    near(weight(0), 0);
+    near(weight(8), 0.5);
+    near(weight(-16), 1);
+    near(weight(0, 24), 0.5);
+    near(weight(40), 0);
+    e.field = Field::Linear;
+    near(weight(-48), 1);
+    near(weight(-16, 80), 0.84375);
+    near(weight(0), 0.5);
+    near(weight(16), 0.15625);
+    near(weight(32), 0);
+    e.angle = 90;
+    near(weight(16), 0.5);
+    near(weight(0, -16), 0.84375);
+    e.field = Field::LinearMirror;
+    near(weight(32), 1);
+    near(weight(0, -8), 0.84375);
+    near(weight(0, 8), 0.84375);
+    near(weight(0, 40), 0);
+    // cos(90 degrees) rounding must not turn an exact hard boundary on.
+    e.falloff = 0;
+    near(weight(-128, 32), 0);
+    e.field = Field::Linear;
+    near(weight(-128, 32), 0);
+}
+
+void effectorMap() {
+    auto p = oneDot();
+    p.shape = Shape::Custom;
+    p.sizeMode = SizeMode::Alpha;
+    p.mask = Mask::Layer;
+    p.color = {0, 1, 0};
+    p.opacity = 0.25;
+    auto& e = p.effector;
+    e.enabled = true;
+    e.field = Field::Map;
+    e.opacity = 1;
+    e.x = e.y = 10;
+    Frame<> source(64, 64, {0.5f, 0, 0, 0});
+    Frame<> shape(4, 4, {0.5f, 0.5f, 0, 0});
+    Frame<> mask(64, 64, {0.8f, 0, 0, 0});
+    Frame<> map(2, 2, {0.5f, 0.5f, 0, 0});
+    Inputs inputs{source.view(), shape.view(), mask.view(), map.view(31, 31)};
+    // The whole point takes the map value at its center, including samples
+    // far beyond the two-pixel map tile. The stamp and mask still multiply it.
+    auto out = draw(p, inputs);
+    near(out.alpha(32, 32), (0.25 + 0.5 * 0.2126) * 0.5 * 0.8);
+    near(out.at(40, 32)[2], out.alpha(32, 32));
+    near(out.at(40, 32)[1], 0);
+    near(out.alpha(48, 32), 0);
+    // Map animation and a change to stamp RGB without changing stamp alpha.
+    for (auto& pixel : map.pixels) pixel = {0.5f, 0.5f, 0.5f, 0.5f};
+    for (auto& pixel : shape.pixels) pixel = {0.5f, 0, 0, 0.5f};
+    auto animated = draw(p, inputs);
+    near(animated.alpha(32, 32), 0.75 * 0.5 * 0.8);
+    near(animated.at(32, 32)[3], 0);
+    e.diameter = 0;
+    near(draw(p, inputs).alpha(32, 32), 0.25 * 0.5 * 0.8);
+
+    // An integer-depth map cropped around the downsampled center. The two
+    // left and right input columns interpolate at the dot's exact position.
+    e.diameter = 64;
+    Frame<std::uint8_t> map8(2, 2, {255, 255, 255, 255});
+    Frame<std::uint16_t> map16(2, 2, {32768, 32768, 32768, 32768});
+    for (int y = 0; y < 2; ++y) {
+        map8.at(1, y) = {};
+        map16.at(1, y) = {};
+    }
+    for (auto view : {map8.view(15, 15), map16.view(15, 15)}) {
+        inputs.map = view;
+        near(draw(p, inputs, 32, 32, {0.5, 0.5}).alpha(16, 16), 0.75 * 0.5 * 0.8);
+    }
+}
+
+void effectorChannels() {
+    auto p = oneDot();
+    p.size = 24;
+    p.shape = Shape::Star;
+    p.opacity = 0.625;
+    p.color = {0.5f, 0.25f, 0.25f}; // HSV 0, 0.5, 0.5
+    p.angle = -17;
+    p.gridAngle = 30;
+    // Each full-strength channel should match editing just that one base
+    // value. Checking every pixel also catches unintended center shifts.
+    auto check = [&](double Effector::*member, double value, Params expected) {
+        auto active = p;
+        active.effector.enabled = true;
+        active.effector.x = active.effector.y = 32;
+        active.effector.*member = value;
+        auto actual = draw(active);
+        auto wanted = draw(expected);
+        for (int y = 0; y < actual.h; ++y)
+            for (int x = 0; x < actual.w; ++x)
+                for (int c = 0; c < 4; ++c)
+                    near(actual.at(x, y)[c], wanted.at(x, y)[c]);
+    };
+    auto ref = p;
+    ref.size = 36;
+    check(&Effector::size, 0.5, ref);
+    ref.size = 0;
+    check(&Effector::size, -1.5, ref);
+    ref = p;
+    ref.opacity = 1;
+    check(&Effector::opacity, 0.8, ref);
+    ref.opacity = 0;
+    check(&Effector::opacity, -0.9, ref);
+    ref = p;
+    ref.color = {0.25f, 0.5f, 0.25f};
+    check(&Effector::hue, 480, ref);
+    ref.color = {0.25f, 0.25f, 0.5f};
+    check(&Effector::hue, -120, ref);
+    ref.color = {0.5f, 0, 0};
+    check(&Effector::saturation, 0.9, ref);
+    ref.color = {0.5f, 0.5f, 0.5f};
+    check(&Effector::saturation, -0.9, ref);
+    ref.color = {1, 0.5f, 0.5f};
+    check(&Effector::value, 0.9, ref);
+    ref.color = {0, 0, 0};
+    check(&Effector::value, -0.9, ref);
+    for (auto rotation : {Rotation::Default, Rotation::TowardCenter, Rotation::Fixed}) {
+        p.rotation = rotation;
+        ref = p;
+        ref.angle -= 40;
+        check(&Effector::rotation, -40, ref);
+    }
+    // Raising opacity must work even if the original points were invisible.
+    p.opacity = 0;
+    ref = p;
+    ref.opacity = 0.25;
+    check(&Effector::opacity, 0.25, ref);
+}
+
+void effectorSampling() {
+    auto p = oneDot();
+    p.size = 24;
+    p.opacity = 0.75;
+    auto& e = p.effector;
+    e.enabled = true;
+    e.x = 16;
+    e.y = 32;
+    e.diameter = 64;
+    e.opacity = -0.5;
+    e.size = 2;
+    e.hue = 120;
+    p.color = {1, 0, 0};
+    // 50% weight changes diameter to 48 and red to yellow. A tile that
+    // misses the entire original shape must still include the enlarged dot.
+    auto full = draw(p);
+    near(full.alpha(52, 32), 0.5);
+    near(full.at(52, 32)[1], 0.5);
+    near(full.at(52, 32)[2], 0.5);
+    near(full.at(52, 32)[3], 0);
+    auto tile = draw(p, {}, 12, 16, {}, 50, 24);
+    for (int y = 0; y < tile.h; ++y)
+        for (int x = 0; x < tile.w; ++x)
+            CHECK(tile.at(x, y) == full.at(x + 50, y + 24));
+    for (int step : {2, 4}) {
+        auto preview = draw(p, {}, 64 / step, 64 / step, {1.0/step, 1.0/step});
+        near(preview.alpha(48 / step, 32 / step), 0.5);
+        near(preview.alpha(60 / step, 32 / step), 0);
+    }
+    // Sub-step animation must be continuous and revisiting a frame exact.
+    e.x += 0.01;
+    auto a = draw(p);
+    CHECK(a.alpha(32, 32) < full.alpha(32, 32));
+    near(a.alpha(32, 32), 0.5 - 0.5 * 1.5 * 0.01 / 32, 1e-6);
+    e.x = -55;
+    near(draw(p).alpha(32, 32), 0.75);
+    e.x = 16;
+    CHECK(draw(p).pixels == full.pixels);
+    p.mask = Mask::Default;
+    Frame<> source(64, 64, {0.5f, 0, 0, 0});
+    auto reference = draw(p, {source.view()});
+    integerDepth<std::uint8_t>(p, reference, 255);
+    integerDepth<std::uint16_t>(p, reference, 32768);
+
+    // At +1000% and full weight the radius becomes 132 layer pixels.
+    // Even this distant, nonuniformly scaled ROI must include the center dot.
+    p.mask = Mask::None;
+    e.x = 32;
+    e.size = 10;
+    auto edge = draw(p, {}, 16, 8, {0.5, 0.25}, 74, 4);
+    near(edge.alpha(2, 4), 0.25);
+    near(edge.alpha(14, 4), 0);
+}
+
 void safety() {
     auto p = oneDot();
     Frame<> out(256, 256);
@@ -497,7 +817,13 @@ int main() {
         {"T10 preview centroids", preview},
         {"T05/T10 subpixel halftone coverage vs grid phase", tinyDots},
         {"T11 empty, invalid, excessive and cancelled requests", safety},
-        {"T12 ARGB 8/16/32 and negative row stride", depths}
+        {"T12 ARGB 8/16/32 and negative row stride", depths},
+        {"T05/T09/T12/T15 straight ARGB, blue edges and white matte", straightAlpha},
+        {"T15 effector defaults, bypass and missing map", effectorBypass},
+        {"T15 radial and linear fields, mirrors and falloff", effectorFields},
+        {"T15/T16 independent map, source, mask and shape", effectorMap},
+        {"T16 independent size, opacity, rotation and HSV offsets", effectorChannels},
+        {"T17 animated field, enlarged ROI, previews and depths", effectorSampling}
     };
     int failed = 0;
     for (const auto& test : tests) {

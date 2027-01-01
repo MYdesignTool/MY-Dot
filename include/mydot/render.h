@@ -10,10 +10,25 @@ enum class Shape { Circle = 1, Rectangle, Rounded, Cross, Star, Custom };
 enum class Rotation { Default = 1, TowardCenter, Fixed };
 enum class SizeMode { Fixed = 1, Luminance, Alpha };
 enum class Mask { Default = 1, None, Layer };
+enum class Field { Map = 1, Radial, RadialMirror, Linear, LinearMirror };
 enum class Depth { U8, U16, F32 };
+enum class AlphaMode { Premultiplied, Straight };
 enum class Status { Ok, InvalidInput, LimitExceeded, Cancelled };
 
 struct Color { float r, g, b; };
+struct Effector {
+    bool enabled = false;
+    double x = 0, y = 0; // initialized by the host, independent of the grid center
+    double diameter = 200, angle = 0, falloff = 1;
+    Field field = Field::Radial;
+    double size = 0, opacity = 0, rotation = 0;
+    double hue = 0, saturation = 0, value = 0;
+
+    bool active() const {
+        return enabled && diameter > 0 &&
+            (size || opacity || rotation || hue || saturation || value);
+    }
+};
 struct Params {
     Shape shape = Shape::Circle;
     double roundness = 0.25;  // fraction of half the side
@@ -39,9 +54,10 @@ struct Params {
 
     bool transparent = true;
     Color background{0, 0, 0};
+    Effector effector{};
 };
 
-// Premultiplied ARGB in memory order. Unity is 255, 32768 or 1.0.
+// ARGB in memory order. Unity is 255, 32768 or 1.0.
 // Each view is a tile. origin is its top-left edge in downsampled layer pixels.
 // A missing image is {}. The caller owns all memory for the duration of render().
 template<class Pointer> struct View {
@@ -50,10 +66,11 @@ template<class Pointer> struct View {
     std::ptrdiff_t rowBytes = 0;
     Depth depth = Depth::U8;
     int originX = 0, originY = 0;
+    AlphaMode alphaMode = AlphaMode::Premultiplied;
 };
 using Image = View<const void*>;
 using Output = View<void*>;
-struct Inputs { Image source, custom, mask; };
+struct Inputs { Image source, custom, mask, map; };
 struct Control {
     // Downsampled pixels per full-resolution pixel. All Params lengths are full resolution.
     double scaleX = 1, scaleY = 1;

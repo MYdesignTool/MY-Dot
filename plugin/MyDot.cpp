@@ -29,7 +29,7 @@
 namespace {
 using namespace mydot;
 
-static_assert(MYDOT_VERSION == PF_VERSION(0, 1, 0, PF_Stage_DEVELOP, 1));
+static_assert(MYDOT_VERSION == PF_VERSION(0, 1, 0, PF_Stage_DEVELOP, 3));
 static_assert(MYDOT_FLAGS == (PF_OutFlag_DEEP_COLOR_AWARE | PF_OutFlag_SEND_UPDATE_PARAMS_UI |
                              PF_OutFlag_USE_OUTPUT_EXTENT));
 static_assert(MYDOT_FLAGS2 == (PF_OutFlag2_SUPPORTS_SMART_RENDER | PF_OutFlag2_FLOAT_COLOR_AWARE |
@@ -42,7 +42,9 @@ enum Index {
     GridGroup, G02, G03, G04, G06, GridEnd,
     HalfGroup, H01, H02, M01, M02, M04, HalfEnd,
     RandomGroup, R03, R04, R06, R07, R08, R09, R10, R11, R12, RandomEnd,
-    BackgroundGroup, B01, B02, BackgroundEnd, Count
+    BackgroundGroup, B01, B02, BackgroundEnd,
+    EffectorGroup, E01, E02, E03, E04, E05, E06, E07, E09, E11, E12, E13, E14, E15, EffectorEnd,
+    Count
 };
 
 void check(PF_Err err) {
@@ -87,6 +89,8 @@ PF_Err setupParams(PF_InData* in_data, PF_OutData* out) {
     static const Label rotations(L"默认|指向中心|固定角度", "Default|Toward Center|Fixed Angle");
     static const Label modes(L"固定大小|源图亮度|源图 Alpha", "Fixed|Source Luminance|Source Alpha");
     static const Label masks(L"默认|无|图层", "Default|None|Layer");
+    static const Label fields(L"使用自定义贴图|径向|径向镜面|线性|线性镜面",
+                              "Custom Map|Radial|Radial Mirror|Linear|Linear Mirror");
     constexpr auto watch = PF_ParamFlag_SUPERVISE;
     constexpr auto collapsed = PF_ParamFlag_START_COLLAPSED;
     constexpr auto percent = PF_ValueDisplayFlag_PERCENT;
@@ -153,6 +157,37 @@ PF_Err setupParams(PF_InData* in_data, PF_OutData* out) {
     PF_ADD_COLOR(Label(L"背景颜色", "Background Color"), 0, 0, 0, 602);
     def = {};
     PF_END_TOPIC(699);
+
+    PF_ADD_TOPICX(Label(L"效果器", "Effector"), collapsed, 700);
+    PF_ADD_CHECKBOXX(Label(L"启用效果器", "Enable Effector"), FALSE, watch, 701);
+    def = {};
+    def.ui_flags = PF_PUI_DISABLED;
+    PF_ADD_POINT(Label(L"位置", "Position"), 50, 50, FALSE, 702);
+    PF_ADD_FLOAT_SLIDERX_DISABLED(Label(L"大小 (作用直径)", "Field Diameter"), 0, 60000, 0, 2000, 200, fine, 0, 0, 703);
+    def = {};
+    def.ui_flags = PF_PUI_DISABLED;
+    PF_ADD_ANGLE(Label(L"角度", "Field Angle"), 0, 704);
+    PF_ADD_FLOAT_SLIDERX_DISABLED(Label(L"衰减", "Falloff"), 0, 100, 0, 100, 100, fine, percent, 0, 705);
+    def = {};
+    def.flags = watch;
+    def.ui_flags = PF_PUI_DISABLED;
+    PF_ADD_POPUP(Label(L"效果贴图", "Effector Map"), 5, 2, fields, 706);
+    def = {};
+    def.ui_flags = PF_PUI_DISABLED;
+    // E08 is the layer's native source selector, independent of M02 and S03.
+    PF_ADD_LAYER(Label(L"自定义贴图", "Custom Map"), PF_LayerDefault_NONE, 707);
+    PF_ADD_FLOAT_SLIDERX_DISABLED(Label(L"网点大小", "Dot Size"), -100, 1000, -100, 100, 0, fine, percent, 0, 709);
+    PF_ADD_FLOAT_SLIDERX_DISABLED(Label(L"不透明度", "Opacity"), -100, 100, -100, 100, 0, fine, percent, 0, 711);
+    def = {};
+    def.ui_flags = PF_PUI_DISABLED;
+    PF_ADD_ANGLE(Label(L"旋转", "Rotation"), 0, 712);
+    def = {};
+    def.ui_flags = PF_PUI_DISABLED;
+    PF_ADD_ANGLE(Label(L"H 色相", "H Hue"), 0, 713);
+    PF_ADD_FLOAT_SLIDERX_DISABLED(Label(L"S 饱和度", "S Saturation"), -100, 100, -100, 100, 0, fine, percent, 0, 714);
+    PF_ADD_FLOAT_SLIDERX_DISABLED(Label(L"V 明度", "V Value"), -100, 100, -100, 100, 0, fine, percent, 0, 715);
+    def = {};
+    PF_END_TOPIC(799);
     out->num_params = Count;
     return PF_Err_NONE;
 }
@@ -195,6 +230,13 @@ void updateUI(PF_InData* in_data, PF_ParamDef* params[]) {
     enable(M02, params[M01]->u.pd.value == int(Mask::Layer));
     enable(M04, params[M01]->u.pd.value != int(Mask::None));
     enable(B02, !params[B01]->u.bd.value);
+    const bool enabled = params[E01]->u.bd.value != 0;
+    const auto field = Field(params[E06]->u.pd.value);
+    for (Index i : {E03, E06, E09, E11, E12, E13, E14, E15}) enable(i, enabled);
+    enable(E02, enabled && field != Field::Map);
+    enable(E05, enabled && field != Field::Map);
+    enable(E04, enabled && (field == Field::Linear || field == Field::LinearMirror));
+    enable(E07, enabled && field == Field::Map);
 
     // PF_UpdateParamUI cannot change visibility in AE. Change only the two
     // affected stream flags, without adding entries to the user's undo stack.
@@ -256,6 +298,14 @@ Params readParams(PF_InData* in, PF_ParamDef** supplied) {
     auto slider = [&](Index i) { return get(i).def->u.fs_d.value; };
     auto menu = [&](Index i) { return get(i).def->u.pd.value; };
     auto on = [&](Index i) { return get(i).def->u.bd.value != 0; };
+    auto point = [&](Index i, double& x, double& y) {
+        A_FloatPoint v{};
+        check(points->PF_GetFloatingPointValueFromPointDef(in->effect_ref, get(i).def, &v));
+        // AE already adjusts point controls for the preview resolution.
+        // The renderer takes all distances in full-resolution pixels.
+        x = v.x / scale(in->downsample_x);
+        y = v.y / scale(in->downsample_y);
+    };
     auto angle = [&](Index i) {
         A_FpLong value{};
         check(angles->PF_GetFloatingPointValueFromAngleDef(in->effect_ref, get(i).def, &value));
@@ -276,12 +326,7 @@ Params readParams(PF_InData* in, PF_ParamDef** supplied) {
     p.opacity = slider(S09) / 100;
     p.spacingX = slider(G02);
     p.spacingY = slider(G03);
-    A_FloatPoint center{};
-    check(points->PF_GetFloatingPointValueFromPointDef(in->effect_ref, get(G04).def, &center));
-    // AE already adjusts point controls for the preview resolution. The
-    // standalone renderer takes all distances in full-resolution pixels.
-    p.centerX = center.x / scale(in->downsample_x);
-    p.centerY = center.y / scale(in->downsample_y);
+    point(G04, p.centerX, p.centerY);
     p.gridAngle = angle(G06);
     p.sizeMode = SizeMode(menu(H01));
     p.invertSample = on(H02);
@@ -298,6 +343,21 @@ Params readParams(PF_InData* in, PF_ParamDef** supplied) {
     p.randomValue = slider(R12) / 100;
     p.transparent = on(B01);
     p.background = color(B02);
+    auto& e = p.effector;
+    e.enabled = on(E01);
+    if (e.enabled) {
+        point(E02, e.x, e.y);
+        e.diameter = slider(E03);
+        e.angle = angle(E04);
+        e.falloff = slider(E05) / 100;
+        e.field = Field(menu(E06));
+        e.size = slider(E09) / 100;
+        e.opacity = slider(E11) / 100;
+        e.rotation = angle(E12);
+        e.hue = angle(E13);
+        e.saturation = slider(E14) / 100;
+        e.value = slider(E15) / 100;
+    }
     return p;
 }
 
@@ -315,7 +375,25 @@ struct Frame {
     bool custom = false;
     bool mask = false;
     bool selectedMask = false;
+    bool map = false;
 };
+
+bool needsMap(const Params& p) {
+    return p.effector.active() && p.effector.field == Field::Map;
+}
+
+// Size and influence both sample at the displaced dot center. A dot can
+// reach into this tile from outside it, especially at +1000% size. Expand
+// for the longest possible half-diagonal, antialiasing and bilinear taps.
+PF_LRect centerSamples(const Params& p, PF_LRect tile, double sx, double sy) {
+    const double gain = p.effector.active() ? 1 + std::max(0., p.effector.size) : 1;
+    const double side = p.size * (1 + std::abs(p.randomSize)) * gain;
+    if (!std::isfinite(side)) throw PF_Err(PF_Err_BAD_CALLBACK_PARAM);
+    const double reach = std::clamp(side, 0., 660000.) * std::sqrt(0.5) + 1.5 / std::min(sx, sy);
+    const auto dx = A_long(std::ceil(reach * sx)) + 1;
+    const auto dy = A_long(std::ceil(reach * sy)) + 1;
+    return {tile.left - dx, tile.top - dy, tile.right + dx, tile.bottom + dy};
+}
 
 void preRender(PF_InData* in, PF_PreRenderExtra* extra) {
     const auto request = extra->input->output_request;
@@ -342,19 +420,18 @@ void preRender(PF_InData* in, PF_PreRenderExtra* extra) {
               in->current_time, in->time_step, in->time_scale, &result));
         return result;
     };
-    if (p.sizeMode != SizeMode::Fixed || p.mask == Mask::Default) {
-        auto region = tile;
-        if (p.sizeMode != SizeMode::Fixed) {
-            // A dot touching this tile may sample its center in a neighboring
-            // tile. Cover the largest rotated square and bilinear filter.
-            const double reach = std::clamp(p.size * (1 + p.randomSize), 0., 60000.) * std::sqrt(0.5);
-            if (!std::isfinite(reach)) throw PF_Err(PF_Err_BAD_CALLBACK_PARAM);
-            const auto dx = A_long(std::ceil(reach * sx)) + 2;
-            const auto dy = A_long(std::ceil(reach * sy)) + 2;
-            region = intersect({tile.left - dx, tile.top - dy, tile.right + dx, tile.bottom + dy}, bounds);
-        }
+    const bool halftone = p.sizeMode != SizeMode::Fixed;
+    const auto centers = halftone || needsMap(p) ? centerSamples(p, tile, sx, sy) : tile;
+    if (halftone || p.mask == Mask::Default) {
+        const auto region = halftone ? intersect(centers, bounds) : tile;
         const auto channels = p.sizeMode == SizeMode::Luminance ? PF_ChannelMask_ARGB : PF_ChannelMask_ALPHA;
         frame->source = !empty(checkout(Input, Input, region, channels).result_rect);
+    }
+    if (needsMap(p)) {
+        const auto full = checkout(E07, Count + 1, {}, PF_ChannelMask_ARGB).max_result_rect;
+        const auto region = intersect(centers, full);
+        if (!empty(region))
+            frame->map = !empty(checkout(E07, E07, region, PF_ChannelMask_ARGB).result_rect);
     }
     if (p.shape == Shape::Custom) {
         // Discover the complete image before requesting pixels. The visible
@@ -389,14 +466,14 @@ Depth depth(const Worlds& worlds, const PF_EffectWorld* world) {
 Image image(const Worlds& worlds, const PF_EffectWorld* world, bool smart) {
     if (!world || !world->data || world->width <= 0 || world->height <= 0) return {};
     return {world->data, int(world->width), int(world->height), world->rowbytes, depth(worlds, world),
-            smart ? int(world->origin_x) : 0, smart ? int(world->origin_y) : 0};
+            smart ? int(world->origin_x) : 0, smart ? int(world->origin_y) : 0, AlphaMode::Straight};
 }
 
 void draw(PF_InData* in, PF_OutData* out, const Worlds& worlds, const Params& params, const Inputs& inputs,
           PF_EffectWorld* dst, bool smart) {
     if (!dst || !dst->data || dst->width <= 0 || dst->height <= 0) return;
     Output output{dst->data, int(dst->width), int(dst->height), dst->rowbytes, depth(worlds, dst),
-                  smart ? int(dst->origin_x) : 0, smart ? int(dst->origin_y) : 0};
+                  smart ? int(dst->origin_x) : 0, smart ? int(dst->origin_y) : 0, AlphaMode::Straight};
     if (!smart) {
         const auto roi = intersect(dst->extent_hint, {0, 0, dst->width, dst->height});
         if (empty(roi)) return;
@@ -435,6 +512,7 @@ void smartRender(PF_InData* in, PF_OutData* out, PF_SmartRenderExtra* extra) {
     if (frame->source) inputs.source = pixels(Input);
     if (frame->custom) inputs.custom = pixels(S03);
     if (frame->mask) inputs.mask = pixels(M02);
+    if (frame->map) inputs.map = pixels(E07);
     // A selected layer can be completely transparent over the requested
     // tile. A missing layer, in contrast, must bypass the mask.
     constexpr PF_Pixel clear{};
@@ -450,7 +528,7 @@ void classicRender(PF_InData* in, PF_OutData* out, PF_ParamDef** values, PF_Effe
     const auto params = readParams(in, values);
     Inputs inputs;
     inputs.source = image(worlds, &values[Input]->u.ld, false);
-    std::unique_ptr<Value> custom, mask;
+    std::unique_ptr<Value> custom, mask, map;
     if (params.shape == Shape::Custom) {
         custom = std::make_unique<Value>(in, nullptr, S03);
         inputs.custom = image(worlds, &custom->def->u.ld, false);
@@ -458,6 +536,10 @@ void classicRender(PF_InData* in, PF_OutData* out, PF_ParamDef** values, PF_Effe
     if (params.mask == Mask::Layer) {
         mask = std::make_unique<Value>(in, nullptr, M02);
         inputs.mask = image(worlds, &mask->def->u.ld, false);
+    }
+    if (needsMap(params)) {
+        map = std::make_unique<Value>(in, nullptr, E07);
+        inputs.map = image(worlds, &map->def->u.ld, false);
     }
     draw(in, out, worlds, params, inputs, dst, false);
 }
@@ -486,7 +568,7 @@ extern "C" DllExport PF_Err EffectMain(PF_Cmd cmd, PF_InData* in_data, PF_OutDat
                                         PF_ParamDef* params[], PF_LayerDef* output, void* extra) {
     try {
         switch (cmd) {
-        case PF_Cmd_ABOUT: strcpy_s(out->return_msg, "MY Dot 0.1.0 (dev 1)\rCPU dot grid and halftone"); break;
+        case PF_Cmd_ABOUT: strcpy_s(out->return_msg, "MY Dot 0.1.0 (dev 3)\rCPU dot grid and halftone"); break;
         case PF_Cmd_GLOBAL_SETUP: setupGlobal(in_data, out); break;
         case PF_Cmd_GLOBAL_SETDOWN:
             if (in_data->global_data) PF_DISPOSE_HANDLE(in_data->global_data);

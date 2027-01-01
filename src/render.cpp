@@ -25,6 +25,14 @@ bool valid(const Params& p, const Control& ctl) {
         if (!std::isfinite(v) || std::abs(v) > 1e12) return false;
     for (float v : {p.color.r,p.color.g,p.color.b,p.background.r,p.background.g,p.background.b})
         if (!std::isfinite(v)) return false;
+    const auto& e = p.effector;
+    if (e.enabled && (!std::isfinite(e.diameter) || e.diameter < 0)) return false;
+    if (e.active()) {
+        if (e.field < Field::Map || e.field > Field::LinearMirror) return false;
+        for (double v : {e.x,e.y,e.diameter,e.angle,e.falloff,e.size,e.opacity,
+                         e.rotation,e.hue,e.saturation,e.value})
+            if (!std::isfinite(v) || std::abs(v) > 1e12) return false;
+    }
     return true;
 }
 
@@ -49,9 +57,9 @@ struct Random {
     }
 };
 
-Color tint(const Params& p, const Random& rng) {
-    if (!p.randomHue && !p.randomSat && !p.randomValue) return p.color;
-    const double r = unit(p.color.r), g = unit(p.color.g), b = unit(p.color.b);
+Color shiftHSV(Color color, double hue, double saturation, double value) {
+    if (!hue && !saturation && !value) return color;
+    const double r = unit(color.r), g = unit(color.g), b = unit(color.b);
     const double peak = std::max({r,g,b}), range = peak-std::min({r,g,b});
     double h = 0;
     if (range > 0) {
@@ -59,11 +67,10 @@ Color tint(const Params& p, const Random& rng) {
         else if (g == peak) h = 2+(b-r)/range;
         else h = 4+(r-g)/range;
     }
-    h += rng.offset(Lane::Hue,p.randomHue)/60;
+    h += hue/60;
     h -= 6*std::floor(h/6);
-    const double sat = std::clamp((peak > 0 ? range/peak : 0)
-                                  + rng.offset(Lane::Saturation,p.randomSat),0.,1.);
-    const double val = std::clamp(peak+rng.offset(Lane::Value,p.randomValue),0.,1.);
+    const double sat = std::clamp((peak > 0 ? range/peak : 0)+saturation,0.,1.);
+    const double val = std::clamp(peak+value,0.,1.);
     auto channel = [&](double k) {
         k += h;
         if (k >= 6) k -= 6;
@@ -80,6 +87,49 @@ double direction(const Params& p, double dx, double dy, const Random& rng) {
         return angle + 90 + std::atan2(-dy,-dx)*(180/pi);
     return angle + p.gridAngle;
 }
+
+// Evaluate once at the displaced dot center, never at individual output
+// pixels. Procedural fields live in full-resolution layer coordinates.
+struct SpatialField {
+    const Effector& e;
+    const Image& map;
+    bool active = e.active() && (e.field != Field::Map || (map.width && map.height));
+    Basis axis = fieldAxis(active ? e.angle : 0);
+
+    static Basis fieldAxis(double angle) {
+        Basis b(angle);
+        // At a hard edge even the tiny residual cosine of 90 degrees can
+        // flip the weight. Preserve all non-cardinal animation values.
+        if (std::fmod(angle,90.) == 0) {
+            b.c = std::round(b.c);
+            b.s = std::round(b.s);
+        }
+        return b;
+    }
+
+    double fade(double t) const {
+        if (t >= 1) return 0;
+        const double f = std::clamp(e.falloff,0.,1.);
+        if (f == 0) return 1;
+        const double u = std::clamp((1-t)/f,0.,1.);
+        return u*u*(3-2*u);
+    }
+
+    double weight(double x, double y, const Control& ctl) const {
+        if (!active) return 0;
+        if (e.field == Field::Map) {
+            const Pixel texel = sample(map,x*ctl.scaleX,y*ctl.scaleY);
+            return luminance(texel)*texel.a;
+        }
+        const double dx = x-e.x, dy = y-e.y;
+        if (e.field == Field::Radial || e.field == Field::RadialMirror) {
+            const double t = 2*std::hypot(dx,dy)/e.diameter;
+            return fade(e.field == Field::Radial ? t : std::abs(2*t-1));
+        }
+        const double d = 2*(dx*axis.c+dy*axis.s)/e.diameter;
+        return fade(e.field == Field::Linear ? (d+1)*0.5 : std::abs(d));
+    }
+};
 
 struct Tile {
     int x, y, width, height;
@@ -106,11 +156,13 @@ struct Renderer {
     const Output& out;
     const Control& ctl;
     Basis grid{p.gridAngle};
+    SpatialField field{p.effector,in.map};
     double scale = std::min(ctl.scaleX,ctl.scaleY);
     CustomShape custom;
     std::array<Pixel,tileW*tileH> buffer;
     std::int64_t cellsLeft = cellBudget, pixelsLeft = pixelBudget;
-    bool draw = p.size > 0 && (p.opacity > 0 || p.randomOpacity != 0);
+    bool draw = p.size > 0 && (p.opacity > 0 || p.randomOpacity != 0 ||
+                               (field.active && p.effector.opacity > 0));
 
     Renderer(const Params& params, const Inputs& inputs, const Output& output,
              const Control& control) : p(params), in(inputs), out(output), ctl(control) {}
@@ -128,13 +180,21 @@ struct Renderer {
         const double u = i*p.spacingX + rng.offset(Lane::X,p.randomX);
         const double v = j*p.spacingY + rng.offset(Lane::Y,p.randomY);
         const double dx = grid.c*u-grid.s*v, dy = grid.s*u+grid.c*v;
-        const double cx = (p.centerX+dx)*ctl.scaleX, cy = (p.centerY+dy)*ctl.scaleY;
+        const double fullX = p.centerX+dx, fullY = p.centerY+dy;
+        const double cx = fullX*ctl.scaleX, cy = fullY*ctl.scaleY;
         double r = p.size*0.5*(1+rng.offset(Lane::Size,p.randomSize));
         if (p.sizeMode != SizeMode::Fixed) {
-            const double value = sampleSize(in.source,cx,cy,p.sizeMode);
+            const auto source = sample(in.source,cx,cy);
+            const double value = p.sizeMode == SizeMode::Alpha ? source.a : luminance(source);
             r *= p.invertSample ? 1-value : value;
         }
-        const float opacity = unit(float(p.opacity+rng.offset(Lane::Opacity,p.randomOpacity)));
+        const auto& e = p.effector;
+        const double w = field.weight(fullX,fullY,ctl);
+        float opacity = unit(float(p.opacity+rng.offset(Lane::Opacity,p.randomOpacity)));
+        if (w > 0) {
+            r *= std::max(0.,1+w*e.size);
+            opacity = unit(float(opacity+w*e.opacity));
+        }
         if (r <= 0 || opacity <= 0) return Status::Ok;
 
         const double bound = reach(r);
@@ -147,8 +207,14 @@ struct Renderer {
         pixelsLeft -= (x1-x0)*(y1-y0);
         if (pixelsLeft < 0) return Status::LimitExceeded;
 
-        const Stamp stamp(p,custom,r,direction(p,dx,dy,rng),ctl);
-        const Color color = tint(p,rng);
+        double angle = direction(p,dx,dy,rng);
+        auto color = shiftHSV(p.color,rng.offset(Lane::Hue,p.randomHue),
+                              rng.offset(Lane::Saturation,p.randomSat),rng.offset(Lane::Value,p.randomValue));
+        if (w > 0) {
+            angle += w*e.rotation;
+            color = shiftHSV(color,w*e.hue,w*e.saturation,w*e.value);
+        }
+        const Stamp stamp(p,custom,r,angle,ctl);
         for (int y = y0; y < y1; ++y) {
             // Always derive sample coordinates from the absolute pixel index,
             // never an increment from the clipped edge of the tile.
@@ -171,7 +237,10 @@ struct Renderer {
         const double hw = t.width*0.5/ctl.scaleX, hh = t.height*0.5/ctl.scaleY;
         const double dx = (double(out.originX)+t.x)/ctl.scaleX+hw-p.centerX;
         const double dy = (double(out.originY)+t.y)/ctl.scaleY+hh-p.centerY;
-        const double extra = reach(0.5*p.size*(1+std::abs(p.randomSize)));
+        // Include enlarged dots whose centers are outside the tile. Shrink
+        // effects cannot reduce this bound because weights may be zero.
+        const double growth = field.active ? 1+std::max(0.,p.effector.size) : 1;
+        const double extra = reach(0.5*p.size*(1+std::abs(p.randomSize))*growth);
         const double c = std::abs(grid.c), s = std::abs(grid.s);
         Span cols{}, rows{};
         if (!cols.set(grid.c*dx+grid.s*dy, c*hw+s*hh+extra+std::abs(p.randomX), p.spacingX) ||
@@ -252,6 +321,10 @@ Status render(const Params& p, const Inputs& in, const Output& out, const Contro
     for (auto status : {detail::validate(out),detail::validate(in.source),
                         detail::validate(in.custom),detail::validate(in.mask)})
         if (status != Status::Ok) return status;
+    if (p.effector.active() && p.effector.field == Field::Map) {
+        const auto status = detail::validate(in.map);
+        if (status != Status::Ok) return status;
+    }
     if (!out.width || !out.height) return Status::Ok;
     if (detail::cancelled(ctl)) return Status::Cancelled;
     try {
