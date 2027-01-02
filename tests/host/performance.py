@@ -18,6 +18,11 @@ trace=(root/"render.tsv").read_bytes()
 launch=json.loads((root/"launch.json").read_text(encoding="utf-8-sig"))
 profile=launch.get("profile4k",False)
 throughput=launch.get("throughput",False)
+latency=launch.get("latency",False)
+idle=launch.get("idleStars",False)
+pauses={}
+latency_counts=dict(ultra=48,bare=48,photo4k=16,motion4k=8,edit4k=8)
+adds={}
 report={}
 queued=launch.get("throughputQueue",False)
 
@@ -76,6 +81,17 @@ for line in (root/"steps.tsv").read_text(encoding="utf-8-sig").splitlines():
             raise ValueError("Unexpected queue")
         queue_case(fields)
         continue
+    if kind=="pause":
+        label,index,expected,actual=fields
+        i=int(index)
+        if (not idle or label!="ultra" or i%2 or i in pauses or
+                int(expected)!=(1000 if i%4 else 3000) or int(actual)<int(expected)-20):
+            raise ValueError("Invalid idle interval")
+        pauses[i]=int(actual)
+        continue
+    if kind=="add":
+        adds[fields[0]]=int(fields[1])
+        continue
     if kind=="wall":
         label,index,ms=fields
         times=report[label].setdefault("export_ms",[])
@@ -100,10 +116,21 @@ for line in (root/"steps.tsv").read_text(encoding="utf-8-sig").splitlines():
     if rec["path"]!=path or index!=len(rec["ms"]):
         raise ValueError("Unexpected path or frame")
     rec["ms"].append((int(b)-int(a))*1000/int(hz))
-    if throughput:
-        if label in ("ultra","starOver") and path!="cuda":
+    if latency or throughput:
+        cache=[line.split() for line in trace[start:end].decode().splitlines() if line.startswith("cache\t")]
+        if cache:
+            marker,=cache
+            if marker[1:4]!=[tid,t,scale] or (label=="motion4k" and int(marker[6])):
+                raise ValueError("Unexpected input cache hit or callback")
+            rec.setdefault("cache_hits",[]).append(int(marker[6]))
+        if label in ("ultra","bare","starOver") and path!="cuda":
             raise ValueError("Dense stars must run on CUDA")
-        if label!="ultra":
+        if label=="bare":
+            with Image.open(root/"frames"/f"ultra-{index}.png") as masked, Image.open(
+                    root/"frames"/f"bare-{index}.png") as actual:
+                if any(hi for _,hi in ImageChops.difference(masked,actual).getextrema()):
+                    raise ValueError("Opaque alpha bypass changed pixels")
+        elif label!="ultra":
             with Image.open(root/"frames"/f"native-{label}-{index}.png") as native, Image.open(
                     root/"frames"/f"{label}-{index}.png") as actual:
                 delta=ImageChops.difference(native,actual)
@@ -134,14 +161,37 @@ for line in (root/"steps.tsv").read_text(encoding="utf-8-sig").splitlines():
             raise ValueError("Full alpha input pixels were requested")
 if throughput and set(report)!={"original4k","photo4k","alpha4k","ultra","starOver"}:
     raise ValueError("Missing throughput case")
-if len(report)!=(5 if throughput else 3 if profile else 6):
+if latency and (set(report)!=set(latency_counts) or set(adds)!=set(report)-{"edit4k"}):
+    raise ValueError("Missing latency scenes")
+if idle and (set(report)!={"ultra"} or set(pauses)!=set(range(0,32,2))):
+    raise ValueError("Missing idle samples")
+if len(report)!=(1 if idle else 5 if throughput or latency else 3 if profile else 6):
     raise ValueError("Missing workload")
 for label,rec in report.items():
     if queued:
         continue
-    if throughput and len(rec["export_ms"])!=32:
+    if latency:
+        if label in adds:
+            rec["add_ms"]=adds[label]
+        if label=="edit4k":
+            with Image.open(root/"frames"/"photo4k-0.png") as old, Image.open(
+                    root/"frames"/"edit4k-0.png") as edited:
+                if not ImageChops.difference(old,edited).convert("RGB").getbbox():
+                    raise ValueError("Editing the source did not invalidate the previous gradient")
+        if label=="ultra":
+            setup,=[line.split() for line in trace.decode().splitlines() if line.startswith("setup\t")]
+            a,b,hz=map(int,setup[-3:])
+            rec["setup_ms"]=(b-a)*1000/hz if b>a else None
+            rec["native_module"]=bool(int(setup[4])) if b>a else None
+        if len(rec["export_ms"])!=latency_counts[label]:
+            raise ValueError("Missing latency export times")
+    if idle:
+        if rec["path"]!="cuda":
+            raise ValueError("Expected CUDA after idle")
+        rec["pause_ms"]=pauses
+    if (throughput or idle) and len(rec["export_ms"])!=32:
         raise ValueError("Missing frame export times")
-    if len(rec["ms"])!=(32 if profile or throughput else 8):
+    if len(rec["ms"])!=(latency_counts[label] if latency else 32 if profile or throughput or idle else 8):
         raise ValueError("Missing frames")
     warm=sorted(rec["ms"][1:])
     rec["median_ms"]=median(warm)

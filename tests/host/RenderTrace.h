@@ -23,7 +23,7 @@ struct RenderTrace {
     const char* kind;
     LARGE_INTEGER start{}, checkpoints[6]{};
     const char* stages[6]{};
-    int used=0;
+    int used=0,cacheHit=-1;
     void stage(const char* name) {
         if (used==6 || (in->width<3840 && in->width!=512)) return;
         stages[used]=name;
@@ -36,6 +36,8 @@ struct RenderTrace {
         LARGE_INTEGER stop{};
         QueryPerformanceCounter(&stop);
         record(kind, in->current_time,in->time_scale,in->width,in->height,start.QuadPart,stop.QuadPart);
+        if (cacheHit>=0)
+            record("cache",in->current_time,in->time_scale,in->width,in->height,cacheHit,0);
         // Emit only after taking the end timestamp. Avoid file access inside measured spans.
         auto prev=start.QuadPart;
         for (int i=0;i<used;++i) {

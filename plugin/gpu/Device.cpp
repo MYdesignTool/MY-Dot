@@ -35,14 +35,28 @@ struct Device {
         return address!=nullptr;
     }
 
-    bool open(void* ctx) {
+    bool native=false;
+    const void* imageForDevice() {
+        int (*getDevice)(int*);
+        int (*attribute)(int*,int,int);
+        int device=0,major=0,minor=0;
+        constexpr int capabilityMajor=75, capabilityMinor=76;
+        if (!bind(getDevice,"cuCtxGetDevice") || !bind(attribute,"cuDeviceGetAttribute") ||
+            getDevice(&device) || attribute(&major,capabilityMajor,device) ||
+            attribute(&minor,capabilityMinor,device)) return nullptr;
+        return nativeImage(major*10+minor);
+    }
+
+    bool open(void* ctx,bool portableOnly) {
         if (!driver || !ctx || !bind(init,"cuInit") || !bind(push,"cuCtxPushCurrent_v2") ||
             !bind(pop,"cuCtxPopCurrent_v2") || !bind(load,"cuModuleLoadData") ||
             !bind(unload,"cuModuleUnload") || !bind(function,"cuModuleGetFunction") ||
             !bind(launch,"cuLaunchKernel") || !bind(sync,"cuStreamSynchronize") ||
             init(0) || push(ctx)) return false;
         context = ctx;
-        const bool ready = !load(&module,mydotPTX) && !function(&kernel,module,"mydotRender") &&
+        const auto* image=portableOnly ? nullptr : imageForDevice();
+        native=image && !load(&module,image);
+        const bool ready = (native || !load(&module,mydotPTX)) && !function(&kernel,module,"mydotRender") &&
             !function(&fixed,module,"mydotFixed") && !function(&bounds,module,"alphaBounds") &&
             !function(&layout,module,"alphaLayout") && !function(&down,module,"alphaScale") &&
             !function(&makeCells,module,"mydotCells") && !function(&rasterCells,module,"mydotCached") &&
@@ -63,10 +77,12 @@ struct Device {
 };
 } // namespace
 
-void* create(void* context) {
+void* create(void* context,bool portableOnly) {
     auto device = std::make_unique<Device>();
-    return device->open(context) ? device.release() : nullptr;
+    return device->open(context,portableOnly) ? device.release() : nullptr;
 }
+
+bool usesNativeCode(const void* device) { return device && static_cast<const Device*>(device)->native; }
 
 void dispose(void* device) { delete static_cast<Device*>(device); }
 
@@ -207,6 +223,17 @@ static std::size_t cellBounds(Work& w,int x,int y,int width,int height,int cellS
     return std::size_t(w.cols)*w.rows*cellSize;
 }
 
+// Rotated grids can need more cells than an unrotated tile. Keep the
+// per-frame ceiling even when the compact rejection data would exceed it.
+static std::size_t starStorage(Work& w,int& side) {
+    for (side=starTile;side>=64;side/=2) {
+        const auto bytes=cellBounds(w,0,0,std::min(side,w.dst.width),
+                                   std::min(side,w.dst.height),starBytes);
+        if (bytes) return bytes;
+    }
+    return 0;
+}
+
 // A per-frame buffer stores either one period of unmasked ink, or the
 // shaded cells shared between tiles. Both paths have a bounded-memory
 // alternative if the host cannot grant the optional allocation.
@@ -224,7 +251,8 @@ std::size_t cacheBytes(Work& w) {
     if (w.mode!=Mode::General) return 0;
     const bool stars=compactStars(w);
     if (!stars && w.maxCandidates>64) return 0;
-    if (stars) return cellBounds(w,0,0,std::min(starTile,w.dst.width),std::min(starTile,w.dst.height),starBytes);
+    int side;
+    if (stars) return starStorage(w,side);
     return cellBounds(w,0,0,w.dst.width,w.dst.height,itemBytes);
 }
 
@@ -253,14 +281,15 @@ static Result dispatch(const Device& d, void* stream, Work& w, Cancel cancel, vo
     if (w.cache && w.mode==Mode::General) {
         void* args[]={&w};
         if (compactStars(w)) {
-            int batches=0;
-            for (int y=0;y<w.dst.height;y+=starTile) for (int x=0;x<w.dst.width;x+=starTile) {
+            int side, batches=0;
+            if (!starStorage(w,side)) return Result::Failed;
+            for (int y=0;y<w.dst.height;y+=side) for (int x=0;x<w.dst.width;x+=side) {
                 if (batches++==4) {
                     if (d.sync(stream)) return Result::Failed;
                     if (cancel && cancel(user)) return Result::Cancelled;
                     batches=1;
                 }
-                const int cols=std::min(starTile,w.dst.width-x), rows=std::min(starTile,w.dst.height-y);
+                const int cols=std::min(side,w.dst.width-x), rows=std::min(side,w.dst.height-y);
                 w.startX=x; w.startY=y;
                 if (!cellBounds(w,x,y,cols,rows,starBytes) ||
                     !run(d.stars,(w.cols*w.rows+127)/128,1,128,1,args) ||

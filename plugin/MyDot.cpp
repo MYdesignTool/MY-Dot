@@ -27,6 +27,7 @@
 #include "mydot/render.h"
 #include "AE_EffectGPUSuites.h"
 #include "gpu/Device.h"
+#include "SourceCache.h"
 
 #include <algorithm>
 #include <cmath>
@@ -207,6 +208,7 @@ void setupGlobal(PF_InData* in_data, PF_OutData* out) {
     *data = id;
     PF_UNLOCK_HANDLE(handle);
     out->global_data = handle;
+    SourceCache::configure(in_data,true);
 }
 
 void updateUI(PF_InData* in_data, PF_ParamDef* params[]) {
@@ -384,6 +386,8 @@ struct Frame {
     Params params;
     bool source = false;
     bool byteComposite = false;
+    bool cacheInput = false;
+    AEGP_GUID sourceKey{};
     bool custom = false;
     bool mask = false;
     bool selectedMask = false;
@@ -421,7 +425,7 @@ void preRender(PF_InData* in, PF_PreRenderExtra* extra) {
     out->result_rect = tile;
     if (empty(tile)) return;
 
-    bool opaqueInput = false;
+    bool opaqueInput = false, animatedInput = false;
     auto frame = std::make_unique<Frame>();
     frame->params = readParams(in, nullptr);
     auto& p = frame->params;
@@ -468,6 +472,8 @@ void preRender(PF_InData* in, PF_PreRenderExtra* extra) {
             qa::record("source",in->current_time,in->time_scale,input.result_rect.right-input.result_rect.left,
                        input.result_rect.bottom-input.result_rect.top,input.solid,frame->source);
 #endif
+        if (frame->byteComposite && !opaqueInput)
+            frame->cacheInput=SourceCache::makeKey(in,*extra->input,frame->sourceKey,animatedInput);
     }
     if (needsMap(p)) {
         const auto full = checkout(E07, Count + 1, {}, PF_ChannelMask_ARGB).max_result_rect;
@@ -504,7 +510,10 @@ void preRender(PF_InData* in, PF_PreRenderExtra* extra) {
 #else
     constexpr bool forceCPU = false;
 #endif
-    if (!forceCPU && !frame->byteComposite && extra->input->what_gpu==PF_GPU_Framework_CUDA && extra->input->gpu_data &&
+    // An animated stack cannot reuse the input. Allow CUDA in that case,
+    // retaining the byte compositor if the host chooses software rendering.
+    if (!forceCPU && (!frame->byteComposite || animatedInput) &&
+        extra->input->what_gpu==PF_GPU_Framework_CUDA && extra->input->gpu_data &&
         gpu::prepare(frame->work,p,sx,sy,in->width,in->height))
         out->flags |= PF_RenderOutputFlag_GPU_RENDER_POSSIBLE;
 #ifdef MYDOT_QA
@@ -589,7 +598,11 @@ void smartRender(PF_InData* in, PF_OutData* out, PF_SmartRenderExtra* extra) {
         return image(worlds, world, true);
     };
     Inputs inputs;
-    if (frame->source) inputs.source = pixels(Input);
+    SourceCache sourceCache;
+    bool fetched=false;
+    auto source=[&] { fetched=true; return pixels(Input); };
+    if (frame->source)
+        inputs.source = frame->cacheInput ? sourceCache.read(in,frame->sourceKey,source) : source();
     if (frame->custom) inputs.custom = pixels(S03);
     if (frame->mask) inputs.mask = pixels(M02);
     if (frame->map) inputs.map = pixels(E07);
@@ -609,6 +622,7 @@ void smartRender(PF_InData* in, PF_OutData* out, PF_SmartRenderExtra* extra) {
     draw(in, out, worlds, frame->params, inputs, dst, true, frame->byteComposite);
 #ifdef MYDOT_QA
     trace.stage("draw");
+    if (frame->cacheInput) trace.cacheHit=!fetched;
 #endif
 }
 
@@ -621,9 +635,14 @@ void deviceSetup(PF_InData* in, PF_OutData* out, PF_GPUDeviceSetupExtra* extra) 
     PF_GPUDeviceInfo info{};
     if (devices->GetDeviceInfo(in->effect_ref,extra->input->device_index,&info) ||
         !info.compatibleB || !info.contextPV) return;
+#ifdef MYDOT_QA
+    LARGE_INTEGER begin{},end{};
+    QueryPerformanceCounter(&begin);
+#endif
     extra->output->gpu_data = gpu::create(info.contextPV);
 #ifdef MYDOT_QA
-    qa::record("setup",extra->input->what_gpu,extra->output->gpu_data!=nullptr,0,0,0,0);
+    QueryPerformanceCounter(&end);
+    qa::record("setup",extra->input->what_gpu,extra->output->gpu_data!=nullptr,gpu::usesNativeCode(extra->output->gpu_data),0,begin.QuadPart,end.QuadPart);
 #endif
     if (extra->output->gpu_data) out->out_flags2 |= PF_OutFlag2_SUPPORTS_GPU_RENDER_F32;
 }
@@ -764,6 +783,7 @@ extern "C" DllExport PF_Err EffectMain(PF_Cmd cmd, PF_InData* in_data, PF_OutDat
             break;
         case PF_Cmd_GLOBAL_SETUP: setupGlobal(in_data, out); break;
         case PF_Cmd_GLOBAL_SETDOWN:
+            SourceCache::configure(in_data,false);
             if (in_data->global_data) PF_DISPOSE_HANDLE(in_data->global_data);
             out->global_data = nullptr;
             break;

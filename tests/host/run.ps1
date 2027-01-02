@@ -12,6 +12,8 @@ param(
     [switch]$Performance,
     [switch]$Composite,
     [switch]$Profile4K,
+    [switch]$Latency,
+    [switch]$IdleStars,
     [switch]$Throughput,
     [switch]$ThroughputQueue,
     [switch]$Cuda,
@@ -32,6 +34,10 @@ $hash = (Get-FileHash -LiteralPath $binaryFile.FullName).Hash
 if ($Acceleration -and (!$QA -or $PanelProbe -or $Interactive)) { throw 'Acceleration tests require QA only.' }
 if ($Cuda -and (!$QA -or $PanelProbe -or $Interactive)) { throw 'CUDA tests require QA only.' }
 if ($ThroughputQueue) { $Throughput=$true }
+if ($Latency -or $IdleStars) {
+    if ($Profile4K -or $Throughput -or ($Latency -and $IdleStars)) { throw 'Each latency test requires a separate process.' }
+    $Performance=$true
+}
 if ($Profile4K -and $Throughput) { throw 'Choose either a CUDA diagnostic or normal throughput.' }
 if ($Profile4K -or $Throughput) { $Performance=$true }
 if ($Performance -and (!$Cuda -or $Acceleration)) { throw 'Performance tests require -QA -Cuda without -Acceleration.' }
@@ -67,6 +73,8 @@ $record = [ordered]@{
 if ($useViewer) { $record.interactionFinished = $false }
 if ($QA) { $record.cudaRequested = [bool]$Cuda }
 if ($Profile4K) { $record.profile4k = $true }
+if ($Latency) { $record.latency = $true }
+if ($IdleStars) { $record.idleStars = $true }
 if ($Throughput) { $record.throughput = $true }
 if ($ThroughputQueue) { $record.throughputQueue = $true }
 if ($PanelProbe) { $record.panelProbeVerified = $false }
@@ -117,6 +125,8 @@ $bootstrap = @'
     $.global.myDotRun = root;
     $.global.myDotName = "__MATCH_NAME__";
     $.global.myDotCuda = __CUDA__;
+    $.global.myDotIdle = __IDLE__;
+    $.global.myDotLatency = __LATENCY__;
     $.global.myDotProfile = __PROFILE__;
     $.global.myDotThroughput = __THROUGHPUT__;
     $.global.myDotQueue = __THROUGHPUT_QUEUE__;
@@ -128,6 +138,8 @@ $bootstrap = @'
 $localEntry = Join-Path $folder 'start.jsx'
 $bootstrap = $bootstrap.Replace('__THROUGHPUT_QUEUE__', $ThroughputQueue.ToString().ToLowerInvariant())
 $bootstrap = $bootstrap.Replace('__THROUGHPUT__', $Throughput.ToString().ToLowerInvariant())
+$bootstrap = $bootstrap.Replace('__IDLE__', $IdleStars.ToString().ToLowerInvariant())
+$bootstrap = $bootstrap.Replace('__LATENCY__', $Latency.ToString().ToLowerInvariant())
 $bootstrap = $bootstrap.Replace('__PROFILE__', $Profile4K.ToString().ToLowerInvariant())
 $bootstrap = $bootstrap.Replace('__CUDA__', $Cuda.ToString().ToLowerInvariant())
 $bootstrap = $bootstrap.Replace('__INTERACTIVE__', $useViewer.ToString().ToLowerInvariant()).Replace('__FIXTURE__',$fixture).Replace('__MATCH_NAME__',$matchName)

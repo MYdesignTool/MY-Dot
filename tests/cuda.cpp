@@ -48,11 +48,16 @@ constexpr int width=139, height=91, pitch=144;
 constexpr size_t bytes=pitch*height*sizeof(Pixel);
 constexpr int stride=pitch*sizeof(Pixel);
 
-void initialize(Driver& driver) {
+void initialize(Driver& driver,bool portableOnly=false,bool timed=false) {
     driver.call("cuInit",0u);
     driver.call("cuCtxCreate_v2",&driver.context,0u,0);
-    driver.device=gpu::create(driver.context);
+    const auto start=std::chrono::steady_clock::now();
+    driver.device=gpu::create(driver.context,portableOnly);
+    const std::chrono::duration<double,std::milli> elapsed=std::chrono::steady_clock::now()-start;
     check(driver.device!=nullptr,"Module setup");
+    check(!portableOnly || !gpu::usesNativeCode(driver.device),"PTX path");
+    if (timed)
+        std::cout<<(gpu::usesNativeCode(driver.device) ? "cubin" : "ptx")<<","<<elapsed.count()<<" ms\n";
     driver.call("cuMemAlloc_v2",&driver.cache,size_t(gpu::cacheLimit+256));
 }
 
@@ -245,7 +250,26 @@ void denseStars(Driver& driver) {
     std::array<unsigned char,256> tail{};
     driver.call("cuMemcpyDtoH_v2",tail.data(),guard,tail.size());
     check(std::all_of(tail.begin(),tail.end(),[](auto v){return v==0xa5;}),"Tiled cache overflow");
+    // The first 256-square footprint exceeds 16 MiB. Require a smaller
+    // tile and verify its seams on a denser grid with a negative origin.
+    p.spacingX=p.spacingY=.5; p.size=1.2; p.gridAngle=45;
+    p.randomX=p.randomY=.07; p.randomSize=.1; p.effector.enabled=false;
+    check(render(p,{},dst)==Status::Ok,"Adaptive star tile CPU");
+    check(gpu::prepare(w,p,1,1,sw,sh),"Adaptive star prepare");
+    w.dst={large,sw,sh,step,3,-7};
+    const auto adaptiveBytes=gpu::cacheBytes(w);
+    check(adaptiveBytes && adaptiveBytes<=gpu::cacheLimit && w.cols<512,"Adaptive star cache");
+    guard=static_cast<char*>(driver.cache)+adaptiveBytes;
+    driver.call("cuMemsetD8_v2",guard,(unsigned char)0xa5,size_t(256));
+    w.cache=driver.cache;
+    check(gpu::render(driver.device,driver.context,nullptr,w)==gpu::Result::Ok,"Adaptive star draw");
+    driver.call("cuMemcpyDtoH_v2",actual.data(),large,actual.size()*sizeof(Pixel));
+    for (size_t k=0;k<actual.size();++k) for (int c=0;c<4;++c)
+        check(actual[k][3-c]==expected[k][c],"Adaptive star pixel drift");
+    driver.call("cuMemcpyDtoH_v2",tail.data(),guard,tail.size());
+    check(std::all_of(tail.begin(),tail.end(),[](auto v){return v==0xa5;}),"Adaptive star overflow");
     driver.call("cuMemFree_v2",large);
+    std::cout<<"PASS adaptive star tiles at 0.5 px pitch and 45 degrees\n";
     std::cout<<"PASS star tile seams, partial edges, cancellation and replay\n";
     std::cout<<"PASS 12 dense star scenes, cached and uncached, pixel exact\n";
 }
@@ -482,9 +506,14 @@ void benchmark(Driver& driver) {
 
 int main(int argc,char** argv) {
     try {
+        const std::string_view mode=argc>1 ? argv[1] : "";
+        const bool cold=mode=="--cold" || mode=="--cold-ptx";
+        // Private test process only. Leave disk caches and driver settings intact.
+        if (cold) check(SetEnvironmentVariableW(L"CUDA_CACHE_DISABLE",L"1")!=0,"Disable test JIT cache");
         Driver driver;
         if (!driver.lib) return 77;
-        initialize(driver);
+        initialize(driver,mode=="--ptx" || mode=="--cold-ptx",cold);
+        if (cold) return 0;
         if (argc==2 && std::string_view(argv[1])=="--bench") benchmark(driver);
         else { exercise(driver); denseStars(driver); straight8(driver); stress(driver); }
         return 0;

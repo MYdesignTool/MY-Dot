@@ -195,8 +195,8 @@ inline void paint(Pixel& d,const Item& s,double ox,double oy,const Work& job) {
 // A dense star has no texture or rounded corners. Store only the values
 // shared by its samples, keeping the same precision and row-major order.
 struct StarCell {
+    float cellX,cellY,bound2,opacity;
     double cx,cy,r,c,s;
-    float opacity;
     Color color;
 };
 static_assert(sizeof(StarCell)==starBytes,"Dense star cache layout");
@@ -215,7 +215,34 @@ extern "C" __global__ void mydotStars(Work job) {
     const auto dot=place(p,ctl,job.source,grid,field,rng,i,j);
     const auto style=shade(p,rng,dot);
     const Basis b(style.angle);
-    static_cast<StarCell*>(job.cache)[k]={dot.cx,dot.cy,dot.r,b.c,b.s,dot.opacity,style.color};
+    // The bound is used for rejection only. Tile-local pixel centers are
+    // 0..255. Inflate by more than the float rounding of both axes and radius.
+    const float bound=float(dot.r+.5/fmin(job.scaleX,job.scaleY))*1.0005f;
+    static_cast<StarCell*>(job.cache)[k]={
+        float(dot.cx-job.dst.originX-job.startX-.5),float(dot.cy-job.dst.originY-job.startY-.5),
+        bound*bound,dot.opacity,dot.cx,dot.cy,dot.r,b.c,b.s,style.color};
+}
+
+// A conservative reject in tile-local coordinates. Fold to the closest
+// star tip in float and reject only distant pixels outside the edge.
+// All hits (and a guard band) still use the original double distance.
+inline bool nearEdge(const StarCell& star,float tx,float ty,float scale) {
+    const float c=float(star.c),s=float(star.s),r=float(star.r)*scale;
+    const float x=fabsf(c*tx+s*ty)*scale, y=(s*tx-c*ty)*scale;
+    float u=x,v=y;
+    auto fold=[&](float sn,float cs) {
+        const float projection=sn*x+cs*y;
+        if (projection>v) {
+            u=fabsf(cs*x-sn*y);
+            v=projection;
+        }
+    };
+    fold(.9510565163f,.3090169944f);
+    fold(.5877852523f,-.8090169944f);
+    v-=r;
+    const float along=fminf(.726542528f*r,fmaxf(0.f,.3090169944f*u-.9510565163f*v));
+    const float ax=u-.3090169944f*along, ay=v+.9510565163f*along;
+    return .3090169944f*v+.9510565163f*u<=0.f || ax*ax+ay*ay<=.251f;
 }
 
 extern "C" __global__ void mydotStarPixels(Work job) {
@@ -246,19 +273,34 @@ extern "C" __global__ void mydotStarPixels(Work job) {
     const int right=min(job.cols-1,int(floor((u+reachX)*job.invPitchX)-job.firstX));
     const int bottom=min(job.rows-1,int(floor((v+reachY)*job.invPitchY)-job.firstY));
     const double scale=fmin(job.scaleX,job.scaleY);
-    const double aa=.5/scale;
-    Pixel d{};
+    const float fx=float(x-job.startX), fy=float(y-job.startY);
+    // Compact survivors in grid order before doing any double precision
+    // geometry. Adjacent threads then process their first hit together.
+    // compactStars bounds the full neighborhood, including rounding, to 64.
+    unsigned long long hits=0;
+    unsigned n=0;
+    const auto* cells=static_cast<const StarCell*>(job.cache);
     for (int j=top;j<=bottom;++j) {
-        const auto* row=static_cast<const StarCell*>(job.cache)+j*job.cols;
+        const auto* row=cells+j*job.cols;
         for (int i=left;i<=right;++i) {
             const auto& star=row[i];
-            const double px=(ox-star.cx)*job.invScaleX, py=(oy-star.cy)*job.invScaleY;
-            const double bound=star.r+aa;
-            if (px*px+py*py>bound*bound+1e-10) continue;
-            const double sx=star.c*px+star.s*py, sy=star.c*py-star.s*px;
-            const float a=star.opacity*unit(float(.5-starDistance(sx,sy,star.r)*scale));
-            if (a>0) over(d,star.color,a);
+            const float tx=(fx-star.cellX)*float(job.invScaleX);
+            const float ty=(fy-star.cellY)*float(job.invScaleY);
+            if (tx*tx+ty*ty<=star.bound2 &&
+                (star.r*scale>4. || nearEdge(star,tx,ty,float(scale)))) hits|=1ULL<<n;
+            ++n;
         }
+    }
+    Pixel d{};
+    const unsigned cols=right-left+1;
+    while (hits) {
+        const unsigned k=__ffsll(hits)-1;
+        hits&=hits-1;
+        const auto& star=cells[(top+k/cols)*job.cols+left+k%cols];
+        const double px=(ox-star.cx)*job.invScaleX, py=(oy-star.cy)*job.invScaleY;
+        const double sx=star.c*px+star.s*py, sy=star.c*py-star.s*px;
+        const float a=star.opacity*unit(float(.5-starDistance(sx,sy,star.r)*scale));
+        if (a>0) over(d,star.color,a);
     }
     finish(job,x,y,d);
 }

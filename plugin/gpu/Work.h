@@ -3,7 +3,7 @@
 
 namespace mydot::gpu {
 constexpr int blockWidth=16, blockHeight=8;
-constexpr int itemBytes=144, starBytes=56, cacheLimit=16*1024*1024;
+constexpr int itemBytes=144, starBytes=72, cacheLimit=16*1024*1024;
 constexpr int starTile=256;
 struct Surface {
     void* data;

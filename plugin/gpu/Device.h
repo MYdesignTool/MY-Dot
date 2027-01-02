@@ -6,7 +6,8 @@ namespace mydot::gpu {
 bool prepare(Work&, const Params&, double sx, double sy, int width, int height);
 std::size_t scratchBytes(const Surface& custom);
 std::size_t cacheBytes(Work& work);
-void* create(void* context);
+void* create(void* context,bool portableOnly=false);
+bool usesNativeCode(const void* device);
 void dispose(void* device);
 #ifdef MYDOT_QA
 bool waitForInputs(const void* device, void* context, void* stream);
