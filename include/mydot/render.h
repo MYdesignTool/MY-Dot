@@ -27,10 +27,16 @@ struct Control {
     void* context = nullptr;
     // Supply both dimensions to translate a custom map relative to the layer center.
     int layerWidth = 0, layerHeight = 0;
+    // Enable direct 8-bit composition when sampling a periodic grid.
+    bool byteComposite = false;
+    // Optional synchronous host scheduler. Each task writes disjoint rows.
+    using Task = void (*)(void*, int);
+    void (*parallel)(void* context, int count, Task task, void* data) = nullptr;
 };
 
 // Percentage controls are fractions. Random amplitudes are symmetric about zero.
 // Luminance uses straight Rec.709 RGB. Diameter scales linearly with the sample.
+bool periodicOriginal8(const Params&, double sx, double sy);
 bool validParams(const Params&, const Control&);
 Status render(const Params&, const Inputs&, const Output&, const Control& = {});
 

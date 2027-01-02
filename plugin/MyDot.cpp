@@ -383,6 +383,7 @@ PF_LRect intersect(PF_LRect a, PF_LRect b) {
 struct Frame {
     Params params;
     bool source = false;
+    bool byteComposite = false;
     bool custom = false;
     bool mask = false;
     bool selectedMask = false;
@@ -420,6 +421,7 @@ void preRender(PF_InData* in, PF_PreRenderExtra* extra) {
     out->result_rect = tile;
     if (empty(tile)) return;
 
+    bool opaqueInput = false;
     auto frame = std::make_unique<Frame>();
     frame->params = readParams(in, nullptr);
     auto& p = frame->params;
@@ -445,12 +447,23 @@ void preRender(PF_InData* in, PF_PreRenderExtra* extra) {
         constexpr long long transferThreshold = 64LL * 1024 * 1024;
         const auto& r = input.result_rect;
         const auto tileBytes = 16LL * (tile.right-tile.left) * (tile.bottom-tile.top);
-        if (tileBytes>=transferThreshold && input.solid && r.left<=tile.left && r.top<=tile.top &&
-            r.right>=tile.right && r.bottom>=tile.bottom && p.mask==Mask::Default && !p.invertMask) {
+        const bool covered = r.left<=tile.left && r.top<=tile.top &&
+                             r.right>=tile.right && r.bottom>=tile.bottom;
+        opaqueInput = input.solid && covered;
+        const bool largeOpaque = tileBytes>=transferThreshold && opaqueInput;
+        if (largeOpaque && p.mask==Mask::Default && !p.invertMask) {
             p.mask = Mask::None;
             frame->source = halftone || p.onOriginal;
         }
+        // For regular 8-bit stacks, direct byte composition avoids
+        // two full-frame host / floating-point GPU conversions. All other
+        // stacks, including custom stamps and random grids, retain CUDA.
+        frame->byteComposite = tileBytes>=transferThreshold && covered &&
+                               extra->input->bitdepth==8 && periodicOriginal8(p,sx,sy);
 #ifdef MYDOT_QA
+        char profile[2]{};
+        if (GetEnvironmentVariableA("MYDOT_PROFILE_GPU",profile,2)==1 && profile[0]=='1')
+            frame->byteComposite=false; // explicitly requested CUDA-only diagnostic
         if (in->width>=3840)
             qa::record("source",in->current_time,in->time_scale,input.result_rect.right-input.result_rect.left,
                        input.result_rect.bottom-input.result_rect.top,input.solid,frame->source);
@@ -481,7 +494,7 @@ void preRender(PF_InData* in, PF_PreRenderExtra* extra) {
         frame->mask = !empty(result.result_rect);
         frame->selectedMask = frame->mask || (result.ref_width > 0 && result.ref_height > 0);
     }
-    out->solid = FALSE;
+    out->solid = p.onOriginal && opaqueInput;
 #ifdef MYDOT_QA
     // Compare CPU and kernel under the same AE export engine to isolate
     // run-to-run variation when 16/32 bpc is encoded as an 8-bit TIFF.
@@ -491,7 +504,7 @@ void preRender(PF_InData* in, PF_PreRenderExtra* extra) {
 #else
     constexpr bool forceCPU = false;
 #endif
-    if (!forceCPU && extra->input->what_gpu==PF_GPU_Framework_CUDA && extra->input->gpu_data &&
+    if (!forceCPU && !frame->byteComposite && extra->input->what_gpu==PF_GPU_Framework_CUDA && extra->input->gpu_data &&
         gpu::prepare(frame->work,p,sx,sy,in->width,in->height))
         out->flags |= PF_RenderOutputFlag_GPU_RENDER_POSSIBLE;
 #ifdef MYDOT_QA
@@ -522,7 +535,7 @@ Image image(const Worlds& worlds, const PF_EffectWorld* world, bool smart) {
 }
 
 void draw(PF_InData* in, PF_OutData* out, const Worlds& worlds, const Params& params, const Inputs& inputs,
-          PF_EffectWorld* dst, bool smart) {
+          PF_EffectWorld* dst, bool smart, bool byteComposite=false) {
     if (!dst || !dst->data || dst->width <= 0 || dst->height <= 0) return;
     Output output{dst->data, int(dst->width), int(dst->height), dst->rowbytes, depth(worlds, dst),
                   smart ? int(dst->origin_x) : 0, smart ? int(dst->origin_y) : 0, AlphaMode::Straight};
@@ -538,7 +551,18 @@ void draw(PF_InData* in, PF_OutData* out, const Worlds& worlds, const Params& pa
     }
     Control ctl{scale(in->downsample_x), scale(in->downsample_y),
                 [](void* ctx) { return PF_ABORT(static_cast<PF_InData*>(ctx)) != PF_Err_NONE; }, in,
-                int(in->width), int(in->height)};
+                int(in->width), int(in->height), byteComposite};
+    if (byteComposite) ctl.parallel=[](void* ctx,int count,Control::Task task,void* data) {
+        auto* host=static_cast<PF_InData*>(ctx);
+        Suite<PF_Iterate8Suite2> it(host,kPFIterate8Suite,kPFIterate8SuiteVersion2);
+        struct Batch { PF_InData* host; Control::Task task; void* data; } batch{host,task,data};
+        check(it->iterate_generic(count,&batch,[](void* ptr,A_long thread,A_long index,A_long) -> PF_Err {
+            const auto& b=*static_cast<Batch*>(ptr);
+            if (!thread && PF_ABORT(b.host)) return PF_Interrupt_CANCEL;
+            b.task(b.data,int(index));
+            return PF_Err_NONE;
+        }));
+    };
     switch (render(params, inputs, output, ctl)) {
     case Status::Ok: return;
     case Status::Cancelled: throw PF_Err(PF_Interrupt_CANCEL);
@@ -569,6 +593,9 @@ void smartRender(PF_InData* in, PF_OutData* out, PF_SmartRenderExtra* extra) {
     if (frame->custom) inputs.custom = pixels(S03);
     if (frame->mask) inputs.mask = pixels(M02);
     if (frame->map) inputs.map = pixels(E07);
+#ifdef MYDOT_QA
+    trace.stage("inputs");
+#endif
     // A selected layer can be completely transparent over the requested
     // tile. A missing layer, in contrast, must bypass the mask.
     constexpr PF_Pixel clear{};
@@ -576,7 +603,13 @@ void smartRender(PF_InData* in, PF_OutData* out, PF_SmartRenderExtra* extra) {
         inputs.mask = {&clear, 1, 1, sizeof(clear), Depth::U8};
     PF_EffectWorld* dst = nullptr;
     check(extra->cb->checkout_output(in->effect_ref, &dst));
-    draw(in, out, worlds, frame->params, inputs, dst, true);
+#ifdef MYDOT_QA
+    trace.stage("output");
+#endif
+    draw(in, out, worlds, frame->params, inputs, dst, true, frame->byteComposite);
+#ifdef MYDOT_QA
+    trace.stage("draw");
+#endif
 }
 
 using Devices = Suite<PF_GPUDeviceSuite1>;

@@ -17,6 +17,7 @@ struct Device {
     HMODULE driver = LoadLibraryExW(L"nvcuda.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
     void *context=nullptr, *module=nullptr, *kernel=nullptr;
     void *fixed=nullptr, *bounds=nullptr, *layout=nullptr, *down=nullptr;
+    void *stars=nullptr, *starPixels=nullptr;
     void *makeCells=nullptr, *rasterCells=nullptr, *repeat=nullptr;
     int (*init)(unsigned);
     int (*push)(void*);
@@ -45,6 +46,7 @@ struct Device {
             !function(&fixed,module,"mydotFixed") && !function(&bounds,module,"alphaBounds") &&
             !function(&layout,module,"alphaLayout") && !function(&down,module,"alphaScale") &&
             !function(&makeCells,module,"mydotCells") && !function(&rasterCells,module,"mydotCached") &&
+            !function(&stars,module,"mydotStars") && !function(&starPixels,module,"mydotStarPixels") &&
             !function(&repeat,module,"mydotRepeat");
         void* previous = nullptr;
         return !pop(&previous) && ready;
@@ -177,6 +179,34 @@ static int period(double pitch,double scale,double center) {
     return 0;
 }
 
+// Above one device pixel in diameter the point-splat terms vanish.
+// Bound the per-pixel loop separately from the larger shared tile footprint.
+static bool compactStars(const Work& w) {
+    const auto& p=w.p;
+    if (p.shape!=Shape::Star || w.maxCandidates<=64 || p.sizeMode!=SizeMode::Fixed) return false;
+    const double gain=p.effector.active() ? 1+std::min(0.,p.effector.size) : 1;
+    if (gain<=0 || std::abs(p.randomSize)>=1 || p.size*(1-std::abs(p.randomSize))*gain*std::min(w.scaleX,w.scaleY)<1.000001) return false;
+    return (std::floor(2*w.reachX/p.spacingX)+2)*(std::floor(2*w.reachY/p.spacingY)+2)<=64;
+}
+
+// Each launch gathers just the grid cells overlapping this output tile.
+// The same allocation is reused in stream order, including the final crop.
+static std::size_t cellBounds(Work& w,int x,int y,int width,int height,int cellSize) {
+    const double hw=width*.5/w.scaleX, hh=height*.5/w.scaleY;
+    const double dx=(w.dst.originX+double(x))/w.scaleX+hw-w.p.centerX;
+    const double dy=(w.dst.originY+double(y))/w.scaleY+hh-w.p.centerY;
+    const double rx=std::abs(w.gridC)*hw+std::abs(w.gridS)*hh+w.reachX;
+    const double ry=std::abs(w.gridS)*hw+std::abs(w.gridC)*hh+w.reachY;
+    const double cols=std::ceil(2*rx/w.p.spacingX)+3;
+    const double rows=std::ceil(2*ry/w.p.spacingY)+3;
+    if (cols*rows*cellSize>cacheLimit) return 0;
+    w.firstX=std::floor((w.gridC*dx+w.gridS*dy-rx)/w.p.spacingX)-1;
+    w.firstY=std::floor((w.gridC*dy-w.gridS*dx-ry)/w.p.spacingY)-1;
+    w.cols=int(cols);
+    w.rows=int(rows);
+    return std::size_t(w.cols)*w.rows*cellSize;
+}
+
 // A per-frame buffer stores either one period of unmasked ink, or the
 // shaded cells shared between tiles. Both paths have a bounded-memory
 // alternative if the host cannot grant the optional allocation.
@@ -191,20 +221,11 @@ std::size_t cacheBytes(Work& w) {
         if (area<=0 || area*16>pixels || w.cols>w.dst.width || w.rows>w.dst.height) return 0;
         return area*4*sizeof(float);
     }
-    if (w.mode!=Mode::General || w.maxCandidates>64) return 0;
-    const double hw=w.dst.width*.5/w.scaleX, hh=w.dst.height*.5/w.scaleY;
-    const double dx=w.dst.originX/w.scaleX+hw-w.p.centerX;
-    const double dy=w.dst.originY/w.scaleY+hh-w.p.centerY;
-    const double rx=std::abs(w.gridC)*hw+std::abs(w.gridS)*hh+w.reachX;
-    const double ry=std::abs(w.gridS)*hw+std::abs(w.gridC)*hh+w.reachY;
-    const double cols=std::ceil(2*rx/w.p.spacingX)+3;
-    const double rows=std::ceil(2*ry/w.p.spacingY)+3;
-    if (cols*rows*itemBytes>cacheLimit) return 0;
-    w.firstX=std::floor((w.gridC*dx+w.gridS*dy-rx)/w.p.spacingX)-1;
-    w.firstY=std::floor((w.gridC*dy-w.gridS*dx-ry)/w.p.spacingY)-1;
-    w.cols=int(cols);
-    w.rows=int(rows);
-    return std::size_t(w.cols)*w.rows*itemBytes;
+    if (w.mode!=Mode::General) return 0;
+    const bool stars=compactStars(w);
+    if (!stars && w.maxCandidates>64) return 0;
+    if (stars) return cellBounds(w,0,0,std::min(starTile,w.dst.width),std::min(starTile,w.dst.height),starBytes);
+    return cellBounds(w,0,0,w.dst.width,w.dst.height,itemBytes);
 }
 
 static Result dispatch(const Device& d, void* stream, Work& w, Cancel cancel, void* user) {
@@ -231,6 +252,22 @@ static Result dispatch(const Device& d, void* stream, Work& w, Cancel cancel, vo
     }
     if (w.cache && w.mode==Mode::General) {
         void* args[]={&w};
+        if (compactStars(w)) {
+            int batches=0;
+            for (int y=0;y<w.dst.height;y+=starTile) for (int x=0;x<w.dst.width;x+=starTile) {
+                if (batches++==4) {
+                    if (d.sync(stream)) return Result::Failed;
+                    if (cancel && cancel(user)) return Result::Cancelled;
+                    batches=1;
+                }
+                const int cols=std::min(starTile,w.dst.width-x), rows=std::min(starTile,w.dst.height-y);
+                w.startX=x; w.startY=y;
+                if (!cellBounds(w,x,y,cols,rows,starBytes) ||
+                    !run(d.stars,(w.cols*w.rows+127)/128,1,128,1,args) ||
+                    !run(d.starPixels,(cols+15)/16,(rows+7)/8,16,8,args)) return Result::Failed;
+            }
+            return Result::Ok;
+        }
         if (!run(d.makeCells,(w.cols*w.rows+127)/128,1,128,1,args) ||
             !run(d.rasterCells,(w.dst.width+15)/16,(w.dst.height+7)/8,16,8,args))
             return Result::Failed;

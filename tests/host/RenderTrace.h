@@ -25,7 +25,7 @@ struct RenderTrace {
     const char* stages[6]{};
     int used=0;
     void stage(const char* name) {
-        if (used==6 || in->width<3840) return;
+        if (used==6 || (in->width<3840 && in->width!=512)) return;
         stages[used]=name;
         QueryPerformanceCounter(&checkpoints[used++]);
     }

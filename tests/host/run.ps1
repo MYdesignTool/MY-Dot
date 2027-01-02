@@ -5,12 +5,15 @@ param(
     [string]$Python = "python",
     [ValidateRange(30,900)][int]$TimeoutSeconds = 180,
     [switch]$Execute,
+    [switch]$Installed,
     [switch]$Interactive,
     [switch]$QA,
     [switch]$Acceleration,
     [switch]$Performance,
     [switch]$Composite,
     [switch]$Profile4K,
+    [switch]$Throughput,
+    [switch]$ThroughputQueue,
     [switch]$Cuda,
     [switch]$PanelProbe
 )
@@ -28,7 +31,9 @@ if ($binaryFile.Name -ne $fileName) { throw "Expected $fileName for this test id
 $hash = (Get-FileHash -LiteralPath $binaryFile.FullName).Hash
 if ($Acceleration -and (!$QA -or $PanelProbe -or $Interactive)) { throw 'Acceleration tests require QA only.' }
 if ($Cuda -and (!$QA -or $PanelProbe -or $Interactive)) { throw 'CUDA tests require QA only.' }
-if ($Profile4K) { $Performance=$true }
+if ($ThroughputQueue) { $Throughput=$true }
+if ($Profile4K -and $Throughput) { throw 'Choose either a CUDA diagnostic or normal throughput.' }
+if ($Profile4K -or $Throughput) { $Performance=$true }
 if ($Performance -and (!$Cuda -or $Acceleration)) { throw 'Performance tests require -QA -Cuda without -Acceleration.' }
 if ($Interactive -and $PanelProbe) { throw 'Choose either interactive or automated panel verification.' }
 if ($Composite -and (!$QA -or $Performance -or $Interactive -or $PanelProbe -or $Acceleration)) { throw 'Composite tests require QA only.' }
@@ -62,11 +67,19 @@ $record = [ordered]@{
 if ($useViewer) { $record.interactionFinished = $false }
 if ($QA) { $record.cudaRequested = [bool]$Cuda }
 if ($Profile4K) { $record.profile4k = $true }
+if ($Throughput) { $record.throughput = $true }
+if ($ThroughputQueue) { $record.throughputQueue = $true }
 if ($PanelProbe) { $record.panelProbeVerified = $false }
+if ($Installed -and ($QA -or $useViewer -or $record.originalInstalls.Count -ne 1 -or
+    $record.originalInstalls[0].Hash -ne $hash -or
+    [IO.Path]::GetFileName($record.originalInstalls[0].Path) -ne $fileName)) {
+    throw 'Installed verification requires exactly one matching production AEX and no QA installation.'
+}
+if ($Installed) { $record.installedVerification = $true }
 $record | ConvertTo-Json -Depth 4
 if (!$Execute) { return }
 $conflicts = @($record.originalInstalls | Where-Object { !$QA -or [IO.Path]::GetFileName($_.Path) -match '^(DotQA|MY[ _-]*Dot[ _-]*QA)' })
-if ($conflicts.Count -or (Test-Path -LiteralPath $testLink)) {
+if ((!$Installed -and $conflicts.Count) -or (Test-Path -LiteralPath $testLink)) {
     throw "Existing MY Dot installation or stage conflict. Use a clean test host."
 }
 if (!$useViewer) {
@@ -81,7 +94,7 @@ $localFixture = Join-Path $folder $fixture
 $localVerifier = Join-Path $folder $verifier
 Copy-Item -LiteralPath "$PSScriptRoot\$fixture" -Destination $localFixture
 Copy-Item -LiteralPath "$PSScriptRoot\$verifier" -Destination $localVerifier
-if ($Composite) {
+if ($Composite -or $Throughput) {
     & $Python $localVerifier $folder --prepare
     if ($LASTEXITCODE) { throw 'Cannot generate RGBA fixtures' }
 }
@@ -105,12 +118,16 @@ $bootstrap = @'
     $.global.myDotName = "__MATCH_NAME__";
     $.global.myDotCuda = __CUDA__;
     $.global.myDotProfile = __PROFILE__;
+    $.global.myDotThroughput = __THROUGHPUT__;
+    $.global.myDotQueue = __THROUGHPUT_QUEUE__;
     try { $.evalFile(new File(root + "__FIXTURE__")); }
     catch (e) { record("error.txt", e.toString() + " line " + e.line); }
     finally { if (!__INTERACTIVE__) record("finished.txt", app.version); }
 })(__ROOT__);
 '@
 $localEntry = Join-Path $folder 'start.jsx'
+$bootstrap = $bootstrap.Replace('__THROUGHPUT_QUEUE__', $ThroughputQueue.ToString().ToLowerInvariant())
+$bootstrap = $bootstrap.Replace('__THROUGHPUT__', $Throughput.ToString().ToLowerInvariant())
 $bootstrap = $bootstrap.Replace('__PROFILE__', $Profile4K.ToString().ToLowerInvariant())
 $bootstrap = $bootstrap.Replace('__CUDA__', $Cuda.ToString().ToLowerInvariant())
 $bootstrap = $bootstrap.Replace('__INTERACTIVE__', $useViewer.ToString().ToLowerInvariant()).Replace('__FIXTURE__',$fixture).Replace('__MATCH_NAME__',$matchName)
@@ -126,9 +143,15 @@ $proc = $null
 $placed = $false
 try {
     Assert-RunScripts
-    New-Item -ItemType Junction -Path $testLink -Target $package.FullName | Out-Null
-    $placed = $true
-    if ((Get-FileHash -LiteralPath $testPlugin).Hash -ne $hash) { throw 'Plugin hash mismatch' }
+    if ($Installed) {
+        if ((Get-FileHash -LiteralPath $record.originalInstalls[0].Path).Hash -ne $hash) {
+            throw 'The installed AEX changed before launch.'
+        }
+    } else {
+        New-Item -ItemType Junction -Path $testLink -Target $package.FullName | Out-Null
+        $placed = $true
+        if ((Get-FileHash -LiteralPath $testPlugin).Hash -ne $hash) { throw 'Plugin hash mismatch' }
+    }
     $start = Get-Date
     $scriptPath = $localEntry.Replace('\','/').Replace("'", "\'")
     $style = if ($Interactive) { 'Normal' } else { 'Hidden' }

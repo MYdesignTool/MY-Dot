@@ -1,8 +1,9 @@
 #include "dot.h"
-#include "composite8.h"
+#include "periodic8.h"
 
 #include <array>
 #include <new>
+#include <numeric>
 
 namespace mydot {
 bool validParams(const Params& p, const Control& ctl) {
@@ -215,7 +216,90 @@ struct Renderer {
     }
 };
 
+Status renderPeriodic8(Params p,const Image& source,const Output& dst,const Control& ctl,int sx,int sy) {
+    static_assert(sizeof(Bytes8)==4);
+    const int cols=int(p.spacingX*ctl.scaleX), rows=int(p.spacingY*ctl.scaleY);
+    const int stride=std::lcm(cols,4);
+    std::vector<Bytes8> pattern(stride*rows);
+    std::vector<Pixel> raw(stride*rows);
+    const bool useMask=p.mask==Mask::Default;
+    const Output tile{pattern.data(),cols,rows,stride*4,Depth::U8,dst.originX,dst.originY,AlphaMode::Straight};
+    p.onOriginal=false;
+    p.mask=Mask::None;
+    const Inputs empty{};
+    Renderer renderer(p,empty,tile,ctl);
+    for (int y=0;y<rows;y+=tileH) {
+        const Tile t{0,y,cols,std::min(tileH,rows-y)};
+        std::fill_n(renderer.buffer.begin(),t.height*tileW,Pixel{});
+        if (renderer.draw) {
+            const auto status=renderer.drawTile(t);
+            if (status!=Status::Ok) return status;
+        }
+        renderer.finish(t);
+        for (int k=0;k<t.height;++k) {
+            auto* row=pattern.data()+(y+k)*stride;
+            auto* dots=raw.data()+(y+k)*stride;
+            std::copy_n(renderer.buffer.data()+k*tileW,cols,dots);
+            for (int x=cols;x<stride;x+=cols) {
+                std::copy_n(row,cols,row+x);
+                std::copy_n(dots,cols,dots+x);
+            }
+        }
+    }
+    // Bound per-frame scratch on large pitches. Fully opaque inputs use
+    // the SIMD path and need no lookup table.
+    std::vector<InkByAlpha> tables;
+    if (useMask && stride*rows<=2048) {
+        tables.resize(stride*rows);
+        for (int i=0;i<stride*rows;++i) {
+            const auto d=raw[i];
+            if (!d.a) continue;
+            for (int a=1;a<256;++a) {
+                const float m=a/255.f;
+                const float opacity=d.a*m;
+                const auto fg=code8(opacity);
+                if (fg) tables[i][a]={fg,code8(d.r*m/opacity),code8(d.g*m/opacity),code8(d.b*m/opacity)};
+            }
+        }
+    }
+    constexpr int chunk=32;
+    auto stripe=[&](int index) {
+        const int end=std::min(dst.height,(index+1)*chunk);
+        for (int y=index*chunk;y<end;++y) {
+            const auto* base=static_cast<const char*>(source.data)+(sy+y)*source.rowBytes+4*sx;
+            auto* out=static_cast<char*>(dst.data)+y*dst.rowBytes;
+            compositeRow8(base,out,dst.width,pattern.data()+(y%rows)*stride,stride,
+                          raw.data()+(y%rows)*stride,useMask,
+                          tables.empty() ? nullptr : tables.data()+(y%rows)*stride);
+        }
+    };
+    const int count=(dst.height+chunk-1)/chunk;
+    if (ctl.parallel && count>1) {
+        ctl.parallel(ctl.context,count,[](void* ptr,int i) { (*static_cast<decltype(stripe)*>(ptr))(i); },&stripe);
+    } else for (int i=0;i<count;++i) {
+        if (cancelled(ctl)) return Status::Cancelled;
+        stripe(i);
+    }
+    return Status::Ok;
+}
+
 } // namespace
+
+bool periodicOriginal8(const Params& p,double sx,double sy) {
+    auto exact=[](double pitch,double scale) {
+        const double pixels=pitch*scale;
+        return (scale==1 || scale==.5 || scale==.25 || scale==.125) &&
+               pixels>=1 && pixels<=128 && pixels==std::floor(pixels);
+    };
+    return p.onOriginal && (p.mask==Mask::None || (p.mask==Mask::Default && !p.invertMask)) && !p.effector.active() &&
+           p.sizeMode==SizeMode::Fixed && p.shape!=Shape::Custom &&
+           (p.shape==Shape::Circle || (!p.randomAngle && p.rotation!=Rotation::TowardCenter)) &&
+           !p.gridAngle && !p.randomSize && !p.randomOpacity && !p.randomX &&
+           !p.randomY && !p.randomHue && !p.randomSat && !p.randomValue &&
+           p.size<=4*std::min(p.spacingX,p.spacingY) &&
+           std::abs(p.centerX)<=65536 && std::abs(p.centerY)<=65536 &&
+           exact(p.spacingX,sx) && exact(p.spacingY,sy);
+}
 
 Status render(const Params& p, const Inputs& in, const Output& out, const Control& ctl) {
     if (!validParams(p,ctl)) return Status::InvalidInput;
@@ -229,6 +313,14 @@ Status render(const Params& p, const Inputs& in, const Output& out, const Contro
     if (!out.width || !out.height) return Status::Ok;
     if (detail::cancelled(ctl)) return Status::Cancelled;
     try {
+        const auto& src=in.source;
+        if (ctl.byteComposite && out.depth==Depth::U8 && src.depth==Depth::U8 &&
+            src.alphaMode==AlphaMode::Straight && out.alphaMode==AlphaMode::Straight &&
+            periodicOriginal8(p,ctl.scaleX,ctl.scaleY)) {
+            const auto x=std::int64_t(out.originX)-src.originX, y=std::int64_t(out.originY)-src.originY;
+            if (x>=0 && y>=0 && x+out.width<=src.width && y+out.height<=src.height)
+                return renderPeriodic8(p,src,out,ctl,int(x),int(y));
+        }
         return Renderer(p,in,out,ctl).run();
     } catch (const std::bad_alloc&) {
         return Status::LimitExceeded;

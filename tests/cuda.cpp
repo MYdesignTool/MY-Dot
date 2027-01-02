@@ -174,6 +174,82 @@ void exercise(Driver& driver) {
               << " periodic, peak absolute error " << peak << '\n';
 }
 
+void denseStars(Driver& driver) {
+    std::vector<Pixel> reference(pitch*height),result(reference);
+    const Output out{reference.data(),width,height,stride,Depth::F32,-4,11,AlphaMode::Straight};
+    for (int n=0;n<12;++n) {
+        Params p;
+        p.shape=Shape::Star; p.mask=Mask::None;
+        const double scale=n%2 ? 1 : .5;
+        p.spacingX=.8/scale; p.spacingY=(n%3 ? .8 : .92)/scale; p.size=1.8/scale;
+        p.seed=n-5; p.centerX=(70.123+n*.173)/scale; p.centerY=45.047/scale;
+        p.randomX=p.spacingX*.14; p.randomY=p.spacingY*.14; p.gridAngle=17.5+n*14;
+        p.color={.17f,.73f,.95f}; p.opacity=.72; p.randomAngle=58; p.randomHue=37;
+        p.randomSize=.21; p.randomOpacity=n%2 ? 0 : .3;
+        auto& e=p.effector;
+        e.enabled=true; e.size=.48; e.rotation=107; e.x=70/scale; e.y=45/scale;
+        e.diameter=54/scale;
+        const int w=int(width/scale),h=int(height/scale);
+        check(render(p,{},out,{scale,scale,nullptr,nullptr,w,h})==Status::Ok,"Dense star CPU");
+        gpu::Work job{};
+        check(gpu::prepare(job,p,scale,scale,w,h),"Dense star prepare");
+        job.dst={driver.output,width,height,stride,-4,11};
+        const auto size=gpu::cacheBytes(job);
+        check(size && size==size_t(job.rows)*job.cols*gpu::starBytes,"Dense star compact cache");
+        auto* guard=static_cast<char*>(driver.cache)+size;
+        driver.call("cuMemsetD8_v2",guard,(unsigned char)0xa5,size_t(256));
+        for (int cached=0;cached<2;++cached) {
+            job.cache=cached ? driver.cache : nullptr;
+            check(gpu::render(driver.device,driver.context,nullptr,job)==gpu::Result::Ok,"Dense star draw");
+            driver.call("cuMemcpyDtoH_v2",result.data(),driver.output,bytes);
+            for (int y=0;y<height;++y) for (int x=0;x<width;++x) for (int c=0;c<4;++c) {
+                const int k=y*pitch+x;
+                check(result[k][3-c]==reference[k][c],"Dense star pixel drift");
+            }
+        }
+        std::array<unsigned char,256> tail{};
+        driver.call("cuMemcpyDtoH_v2",tail.data(),guard,tail.size());
+        check(std::all_of(tail.begin(),tail.end(),[](auto v){return v==0xa5;}),"Star cache overflow");
+    }
+    // Exercise real 256 px tile boundaries, both partial edges, a mid-frame
+    // abort and replay with the same device storage.
+    constexpr int sw=519, sh=269, step=sw*sizeof(Pixel);
+    std::vector<Pixel> expected(sw*sh),actual(sw*sh);
+    void* large=nullptr;
+    driver.call("cuMemAlloc_v2",&large,expected.size()*sizeof(Pixel));
+    Params p;
+    p.shape=Shape::Star; p.mask=Mask::None;
+    p.size=1.8; p.spacingX=p.spacingY=.8; p.gridAngle=17.5;
+    p.randomAngle=58; p.randomHue=37; p.randomSize=.21; p.randomX=p.randomY=.112;
+    p.centerX=257.124; p.centerY=132.731; p.color={.17f,.73f,.95f}; p.opacity=.72;
+    p.effector.enabled=true; p.effector.x=260; p.effector.y=134;
+    p.effector.size=.48; p.effector.rotation=107; p.effector.diameter=160;
+    const Output dst{expected.data(),sw,sh,step,Depth::F32,3,-7,AlphaMode::Straight};
+    check(render(p,{},dst)==Status::Ok,"Star seam reference");
+    gpu::Work w{};
+    check(gpu::prepare(w,p,1,1,sw,sh),"Star seam prepare");
+    w.dst={large,sw,sh,step,3,-7};
+    const auto size=gpu::cacheBytes(w);
+    check(size && size<=gpu::cacheLimit,"Star seam bounded cache");
+    auto* guard=static_cast<char*>(driver.cache)+size;
+    driver.call("cuMemsetD8_v2",guard,(unsigned char)0xa5,size_t(256));
+    w.cache=driver.cache;
+    int polls=0;
+    auto cancel=[](void* v) { return ++*static_cast<int*>(v)==2; };
+    check(gpu::render(driver.device,driver.context,nullptr,w,cancel,&polls)==gpu::Result::Cancelled,
+          "Star batch cancellation");
+    check(gpu::render(driver.device,driver.context,nullptr,w)==gpu::Result::Ok,"Star seam replay");
+    driver.call("cuMemcpyDtoH_v2",actual.data(),large,actual.size()*sizeof(Pixel));
+    for (size_t k=0;k<actual.size();++k) for (int c=0;c<4;++c)
+        check(actual[k][3-c]==expected[k][c],"Star tile seam or order");
+    std::array<unsigned char,256> tail{};
+    driver.call("cuMemcpyDtoH_v2",tail.data(),guard,tail.size());
+    check(std::all_of(tail.begin(),tail.end(),[](auto v){return v==0xa5;}),"Tiled cache overflow");
+    driver.call("cuMemFree_v2",large);
+    std::cout<<"PASS star tile seams, partial edges, cancellation and replay\n";
+    std::cout<<"PASS 12 dense star scenes, cached and uncached, pixel exact\n";
+}
+
 void straight8(Driver& driver) {
     using BytePixel=std::array<unsigned char,4>;
     constexpr int row=pitch*sizeof(BytePixel);
@@ -410,7 +486,7 @@ int main(int argc,char** argv) {
         if (!driver.lib) return 77;
         initialize(driver);
         if (argc==2 && std::string_view(argv[1])=="--bench") benchmark(driver);
-        else { exercise(driver); straight8(driver); stress(driver); }
+        else { exercise(driver); denseStars(driver); straight8(driver); stress(driver); }
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

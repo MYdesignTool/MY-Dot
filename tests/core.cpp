@@ -81,6 +81,44 @@ double mass(const Frame<>& f) {
     return sum;
 }
 
+void periodicOriginal() {
+    // Compare with an independent full raster. Vary group alignment, source
+    // origins, color gradients, AA, overlaps, padding and signed strides.
+    Frame<std::uint8_t> source(284,85);
+    for (int y=0;y<source.h;++y) for (int x=0;x<source.w;++x)
+        source.at(x,y)={255,std::uint8_t(x+y),std::uint8_t(3*x-y),std::uint8_t(255-x)};
+    for (int j=0;j<35;++j) {
+        Params p;
+        p.shape=Shape(1+j%5); p.onOriginal=true; p.mask=Mask::None;
+        p.centerX=1920.123; p.centerY=1080.047;
+        p.color={.17f,.73f,.95f}; p.opacity=j%2 ? .72 : 1.;
+        const double scale=j%3 ? 1 : .5;
+        p.spacingX=(3+j%9)/scale; p.spacingY=(6+j%5)/scale;
+        p.size=(j%3==1 ? 3. : 11.)/scale;
+        p.angle=7*j;
+        if (j==16) for (int y=0;y<source.h;++y) for (int x=0;x<source.w;++x)
+            source.at(x,y)[0]=std::uint8_t(17*x+5*y);
+        if (j%2) p.mask=Mask::Default;
+        auto img=source.view(16,-11);
+        img.alphaMode=AlphaMode::Straight;
+        if (j%2) { img.data=&source.at(0,source.h-1); img.rowBytes=-img.rowBytes; }
+        Frame<std::uint8_t> a(267+j%4,72),b(a);
+        auto dst=a.target(20,-5), fast=b.target(20,-5);
+        dst.alphaMode=fast.alphaMode=AlphaMode::Straight;
+        Control ctl{scale,scale};
+        CHECK(periodicOriginal8(p,scale,scale));
+        CHECK(render(p,{img},dst,ctl)==Status::Ok);
+        ctl.byteComposite=true;
+        ctl.parallel=[](void*,int n,Control::Task task,void* data) { while (n) task(data,--n); };
+        CHECK(render(p,{img},fast,ctl)==Status::Ok);
+        CHECK(a.pixels==b.pixels);
+        p.spacingX+=.0000001;
+        CHECK(!periodicOriginal8(p,scale,scale));
+        p.spacingX=8; p.randomHue=1;
+        CHECK(!periodicOriginal8(p,scale,scale));
+    }
+}
+
 void shapes() {
     Params p = oneDot();
     auto circle = draw(p);
@@ -908,6 +946,7 @@ void safety() {
 int main() {
     struct Case { const char* name; void (*check)(); };
     const Case tests[] = {
+        {"Opaque and translucent periodic byte composites match full raster", periodicOriginal},
         {"T02 built-in silhouettes and coverage", shapes},
         {"T02 custom alpha, holes, tint and changing inputs", customAlpha},
         {"T03 rotations and center fallback", rotation},

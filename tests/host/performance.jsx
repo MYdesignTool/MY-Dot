@@ -13,13 +13,27 @@
         return f.exists ? f.length : 0;
     }
     function scene(label,w,h,shape,pitch,size) {
-        var count=$.global.myDotProfile ? 32 : 8;
-        var c=app.project.items.addComp(label,w,h,1,2,24);
+        var measured=$.global.myDotThroughput;
+        var count=measured || $.global.myDotProfile ? 32 : 8;
+        if ($.global.myDotQueue) count=w>=3840 ? 12 : 48;
+        var c=app.project.items.addComp(label,w,h,1,$.global.myDotQueue ? count/24 : 2,24);
         // The ordinary workloads use only source alpha. Vary the unused RGB
         // so even frame zero needs a fresh callback on repeated runs.
         var tag=parseInt(root.slice(-5,-1),16);
-        var base=$.global.myDotProfile ? [.72,.26,.14] : [.72,(tag%256)/255,Math.floor(tag/256)/255];
-        var l=c.layers.addSolid(base,"target",w,h,1);
+        var original=label==="original4k" || label==="starOver" || label==="photo4k" || label==="alpha4k";
+        var base=original || $.global.myDotProfile ? [.72,.26,.14] : [.72,(tag%256)/255,Math.floor(tag/256)/255];
+        var l;
+        if (measured && (label==="starOver" || label==="alpha4k")) {
+            var opts=new ImportOptions(new File(root+label+".png"));
+            opts.sequence=false;
+            var asset=app.project.importFile(opts);
+            if (asset.mainSource.hasAlpha) asset.mainSource.alphaMode=AlphaMode.STRAIGHT;
+            l=c.layers.add(asset);
+        } else l=c.layers.addSolid(base,"target",w,h,1);
+        if (label==="photo4k") {
+            var ramp=l.property("ADBE Effect Parade").addProperty("ADBE Ramp");
+            ramp.property(1).setValue([7,0]); ramp.property(3).setValue([w,h]);
+        }
         var fx=l.property("ADBE Effect Parade").addProperty(name);
         function p(n) { return fx.property(name+"-"+("0000"+n).slice(-4)); }
         function set(n,x) { p(n).setValue(x); }
@@ -44,10 +58,29 @@
         }
         // Vary the seed so the disk cache cannot serve an earlier run.
         // No randomness is enabled for these three profile scenes.
-        if ($.global.myDotProfile) set(503,parseInt(root.slice(-6,-1),16)%1000000);
+        if ($.global.myDotProfile || (measured && shape!==5)) set(503,parseInt(root.slice(-6,-1),16)%1000000);
         if (label==="unmasked4k") set(401,2);
-        if (label==="original4k") set(601,2);
+        if (original) set(601,2);
         for (var i=0;i<count;++i) p(204).setValueAtTime(i/24,[w/2+.123+i*.173,h/2+.047+i*.081]);
+        if ($.global.myDotQueue) {
+            var queue=app.project.renderQueue, item=queue.items.add(c);
+            item.logType=LogType.ERRORS_ONLY;
+            var output=item.outputModule(1);
+            output.applyTemplate("TIFF Sequence with Alpha");
+            output.file=new File(root+"frames/"+label+"-[####].tif");
+            var begin=offset(), first=new Date().getTime();
+            queue.render();
+            log(["queue",label,begin,offset(),count,w,h,new Date().getTime()-first]);
+            if (item.status!==RQItemStatus.DONE) throw Error("Incomplete "+label);
+            item.remove();
+            return;
+        }
+        if (measured && original) {
+            var dots=c.duplicate(), backdrop=c.duplicate(), ref=app.project.items.addComp("native"+label,w,h,1,2,24);
+            dots.layer(1).property("ADBE Effect Parade").property(name).property(name+"-0601").setValue(1);
+            backdrop.layer(1).property("ADBE Effect Parade").property(name).remove();
+            ref.layers.add(backdrop); ref.layers.add(dots);
+        }
         for (var k=0;k<count;++k) {
             var path=root+"frames/"+label+"-"+k+".png";
             var before=offset(),start=new Date().getTime();
@@ -55,6 +88,15 @@
             while (new File(path).length<100 && new Date().getTime()-start<12000) $.sleep(10);
             if (new File(path).length<100) throw Error("Missing "+path);
             log(["sample",label,k,before,offset(),w,h]);
+            if (measured) log(["wall",label,k,new Date().getTime()-start]);
+        }
+        // Keep reference callbacks and PNG generation out of the timed spans.
+        if (measured && original) for (var j=0;j<count;++j) {
+            var outFile=root+"frames/native-"+label+"-"+j+".png";
+            ref.saveFrameToPng(j/24,new File(outFile));
+            var deadline=new Date().getTime()+12000;
+            while (new File(outFile).length<100 && new Date().getTime()<deadline) $.sleep(10);
+            if (new File(outFile).length<100) throw Error("Missing native reference");
         }
     }
     app.beginSuppressDialogs();
@@ -63,7 +105,16 @@
         app.project.bitsPerChannel=8;
         app.project.gpuAccelType=GpuAccelType.CUDA;
         if (app.project.gpuAccelType!==GpuAccelType.CUDA) throw Error("CUDA unavailable");
-        app.setMultiFrameRenderingConfig(false,100);
+        app.setMultiFrameRenderingConfig($.global.myDotQueue===true,100);
+        if ($.global.myDotThroughput) {
+            scene("original4k",3840,2160,1,6,3);
+            scene("ultra",512,288,5,.8,1.8);
+            scene("starOver",512,288,5,.8,1.8);
+            scene("photo4k",3840,2160,1,6,3);
+            scene("alpha4k",3840,2160,1,6,3);
+            log(["complete"]);
+            return;
+        }
         if ($.global.myDotProfile) {
             scene("dense4k",3840,2160,1,6,3);
             scene("unmasked4k",3840,2160,1,6,3);

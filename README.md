@@ -35,6 +35,10 @@ E03 为零时所有方式均不生效。E05 的 0% 是硬边，100% 使用完整
 
 CUDA 路径支持全部六种点形、半调、随机化、遮罩、两种背景和五种效果器。自定义点形在显卡上查找有效 Alpha 边界、生成多级采样图并按尺寸过滤。变更贴图或切换到全透明帧时，会按当前帧重新计算。网格角度为零、间距能形成短周期且各点样式相同时，可以复用一个完整周期的图案。遮罩和原图始终按输出像素取样。带随机化或效果器的点阵可复用当前帧的点心、颜色和形状信息。超密点阵按固定顺序分批绘制，长任务分段检查取消请求。当请求区域按 BGRA 浮点格式计算达到 64 MiB、且 AE 确认输入完全覆盖该区域并完全不透明时，默认遮罩可以省去像素传输。小请求沿用常规取图，以保留 AE 的多帧调度。半调、反转遮罩和「在原图层上」仍会读取所需图层。
 
+选择「在原图层上」时，插件可在 AE 提供的 8 bpc 图像上直接用 CPU 分行并行合成，减少整帧浮点格式转换。该优化仅用于按 GPU 浮点格式计算达到 64 MiB 且输入完整覆盖的请求。要求网格不旋转、点样式固定、直径不超过较小间距的 4 倍，且使用默认正向遮罩或无遮罩。全、半、四分之一或八分之一分辨率下，两个间距折算到预览画面后都须为 1 到 128 的整数像素。只复用点阵图案，原图 Alpha 和 RGB 仍逐像素读取。上游效果产生的取图耗时可能抵消加速收益。自定义点形、半调、随机点阵和 16/32 bpc 继续支持 CUDA。
+
+超密随机星形在满足尺寸和邻域上限时，使用 256 × 256 的输出分块，按原顺序叠加。每帧按需申请的网格缓存最多 16 MiB。申请失败时仍可使用分批 CUDA 绘制。
+
 缺少可用 CUDA 设备、主机选择软件模式或请求超出安全上限时，插件仍有内置软件渲染路径。极端参数组合可能触发复杂度限制。当前没有 OpenCL 或 Metal 后端。
 
 ## 构建和测试
@@ -71,6 +75,8 @@ $ae = 'D:\Software\Adobe\Adobe After Effects 2023\Support Files'
 .\tests\host\run.ps1 -SupportFiles $ae -Execute
 ```
 
+若目标目录中恰好有一个正式安装文件，且其 SHA-256 与本次构建相同，可加 `-Installed` 验证该文件。脚本只读取安装目录，无需临时链接。仅适用于正式标识的基础回归。
+
 使用 `python tests/host/compare.py <基线运行目录> <新运行目录>` 比较同一宿主中两个已验证构建的全部基线 PNG。脚本核验运行记录和 AEX 哈希，再逐像素检查 RGBA 并记录最大差值。
 
 已安装 MY Dot 时，可用独立标识 `MY Dot QA` 做对照。以下命令沿用上述 SDK 和 NVRTC 路径。第一轮在软件引擎下执行，第二轮启用 CUDA，第三轮使用 AE 渲染队列与原生回调日志，要求 `TIFF Sequence with Alpha` 输出模板。队列对照保留原有 24 帧，在末尾追加 12 帧密集点阵，两段分别检查回调覆盖和并发。省略第三轮的 `-Cuda` 可单测 CPU 多帧渲染。第四轮在六个场景中各输出 8 帧，记录首帧和其余 7 帧的原生渲染回调耗时中位数。QA 含跟踪和测试开关，仅用于临时验证。
@@ -86,11 +92,17 @@ $qa = @{SupportFiles=$ae; Binary='build-qa/Release/DotQA.aex'; QA=$true; Execute
 .\tests\host\run.ps1 @qa -Composite
 .\tests\host\run.ps1 @qa -Composite -Cuda
 .\tests\host\run.ps1 @qa -Profile4K -Cuda -TimeoutSeconds 360
+.\tests\host\run.ps1 @qa -Throughput -Cuda -TimeoutSeconds 360
+.\tests\host\run.ps1 @qa -ThroughputQueue -Cuda -TimeoutSeconds 360
 ```
 
 `-Composite` 用 8 bpc 原生双层叠加对照透明点阵，覆盖全部前景和背景 Alpha 组合、额外的彩色输入及三组点阵。检查解码出的 RGBA，也用 AE 的「转换通道」效果检查直通 RGB。`python tests/host/alpha8_reference.py <运行目录>` 可从第一组原生红蓝渐变重新生成 `src/alpha8_rounding.h`，用于核查当前 AE 版本的字节取整行为。
 
 `-Profile4K` 在透明背景默认遮罩、无遮罩、叠加原图三个场景中各输出 32 帧。一帧预热后统计中位数、P95、最慢帧和超过 16.67 ms 的帧数。分段日志区分输入、输出、临时缓冲分配、设备队列已有工作、点阵绘制与释放。用于诊断的额外同步只在 QA 的这项测试中启用。
+
+分段诊断会强制使用可用的 CUDA 路径。要测量插件在 CUDA 项目中的正常路径选择，请运行 `-Throughput -Cuda`。它在 4K 纯色、渐变、变化 Alpha 三种原图上，以及透明和原图两种超密随机星形场景中各输出 32 帧。验证器逐帧核对回调，并将四组原图叠加与透明点阵交给 AE 原生叠加的结果比对。每个通道都必须完全一致。`metrics.json` 中的 `ms` 是插件回调耗时，`export_ms` 还包含 AE 处理与 PNG 输出，两者均以毫秒计。
+
+`-ThroughputQueue -Cuda` 用同一组场景测试多帧渲染，需要 `TIFF Sequence with Alpha` 模板。每组 4K 渲染 12 帧，两组星形各渲染 48 帧。脚本要求每帧有且只有一次对应的渲染回调，每组均有并发帧，且动画帧互不相同。`metrics.json` 记录含写盘的整段耗时 `wall_ms`、最大并发回调数 `peak_overlap` 和每帧 TIFF 四通道像素的 SHA-256 `pixel_hashes`。比较不同构建时，按场景对照哈希列表。原生叠色对照另由 `-Throughput` 执行。
 
 ### 自动检查两个视图
 

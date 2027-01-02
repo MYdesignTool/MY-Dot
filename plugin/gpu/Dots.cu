@@ -192,6 +192,77 @@ inline void paint(Pixel& d,const Item& s,double ox,double oy,const Work& job) {
     if (a>0) over(d,s.color,a);
 }
 
+// A dense star has no texture or rounded corners. Store only the values
+// shared by its samples, keeping the same precision and row-major order.
+struct StarCell {
+    double cx,cy,r,c,s;
+    float opacity;
+    Color color;
+};
+static_assert(sizeof(StarCell)==starBytes,"Dense star cache layout");
+
+extern "C" __global__ void mydotStars(Work job) {
+    const int k=blockIdx.x*blockDim.x+threadIdx.x;
+    if (k>=job.cols*job.rows) return;
+    const auto i=(long long)job.firstX+k%job.cols;
+    const auto j=(long long)job.firstY+k/job.cols;
+    const auto& p=job.p;
+    Basis grid;
+    grid.c=job.gridC; grid.s=job.gridS;
+    const Control ctl{job.scaleX,job.scaleY,job.layerWidth,job.layerHeight};
+    const SpatialField field{p.effector,job.map};
+    const Random rng(i,j,p.seed);
+    const auto dot=place(p,ctl,job.source,grid,field,rng,i,j);
+    const auto style=shade(p,rng,dot);
+    const Basis b(style.angle);
+    static_cast<StarCell*>(job.cache)[k]={dot.cx,dot.cy,dot.r,b.c,b.s,dot.opacity,style.color};
+}
+
+extern "C" __global__ void mydotStarPixels(Work job) {
+    const int x=job.startX+blockIdx.x*blockDim.x+threadIdx.x;
+    const int y=job.startY+blockIdx.y*blockDim.y+threadIdx.y;
+    if (x>=job.dst.width || y>=job.dst.height) return;
+    const double ox=job.dst.originX+x+.5, oy=job.dst.originY+y+.5;
+    const double dx=ox*job.invScaleX-job.p.centerX, dy=oy*job.invScaleY-job.p.centerY;
+    const double u=job.gridC*dx+job.gridS*dy, v=job.gridC*dy-job.gridS*dx;
+    double reachX=job.reachX, reachY=job.reachY;
+    // Outside a radial field even the largest affected star cannot
+    // contribute beyond the field radius plus its sample support.
+    const auto& e=job.p.effector;
+    if (e.active() && e.size>0 && (e.field==Field::Radial || e.field==Field::RadialMirror)) {
+        const double ex=ox*job.invScaleX-e.x, ey=oy*job.invScaleY-e.y;
+        const double limit=e.diameter*.5+fmax(reachX,reachY)+1;
+        if (ex*ex+ey*ey>limit*limit) {
+            const double radius=job.p.size*.5*(1+fabs(job.p.randomSize));
+            // Remove only the maximum extra radius, retaining the original
+            // jitter, antialias and large-coordinate rounding margins.
+            const double extra=fmax(0.,radius*e.size-1.e-6);
+            reachX-=extra;
+            reachY-=extra;
+        }
+    }
+    const int left=max(0,int(ceil((u-reachX)*job.invPitchX)-job.firstX));
+    const int top=max(0,int(ceil((v-reachY)*job.invPitchY)-job.firstY));
+    const int right=min(job.cols-1,int(floor((u+reachX)*job.invPitchX)-job.firstX));
+    const int bottom=min(job.rows-1,int(floor((v+reachY)*job.invPitchY)-job.firstY));
+    const double scale=fmin(job.scaleX,job.scaleY);
+    const double aa=.5/scale;
+    Pixel d{};
+    for (int j=top;j<=bottom;++j) {
+        const auto* row=static_cast<const StarCell*>(job.cache)+j*job.cols;
+        for (int i=left;i<=right;++i) {
+            const auto& star=row[i];
+            const double px=(ox-star.cx)*job.invScaleX, py=(oy-star.cy)*job.invScaleY;
+            const double bound=star.r+aa;
+            if (px*px+py*py>bound*bound+1e-10) continue;
+            const double sx=star.c*px+star.s*py, sy=star.c*py-star.s*px;
+            const float a=star.opacity*unit(float(.5-starDistance(sx,sy,star.r)*scale));
+            if (a>0) over(d,star.color,a);
+        }
+    }
+    finish(job,x,y,d);
+}
+
 // Prepare each visible grid cell once per frame, including jitter, field
 // evaluation, halftone lookup, HSV conversion and rotation.
 extern "C" __global__ void mydotCells(Work job) {

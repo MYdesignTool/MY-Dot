@@ -44,7 +44,7 @@ with os.add_dll_directory(str(dll.resolve().parent)):
         check(status)
         code = result("PTX")
         kernels=(b"mydotRender",b"mydotFixed",b"alphaBounds",b"alphaLayout",b"alphaScale",
-                 b"mydotCells",b"mydotCached",b"mydotRepeat")
+                 b"mydotCells",b"mydotCached",b"mydotRepeat",b"mydotStars",b"mydotStarPixels")
         if b".extern .func" in code or any(b".entry "+k+b"(" not in code for k in kernels):
             raise RuntimeError("Kernel entry missing or PTX requires an external device function")
     finally:
